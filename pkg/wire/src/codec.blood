@@ -1,0 +1,467 @@
+/// RFC 1035 and EDNS0 (RFC 6891) DNS wire message encoder, decoder, and TCP 2-byte framing.
+namespace dns.wire
+
+/// Options controlling DNS wire message serialization.
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    /// Enable RFC 1035 §4.1.4 domain name pointer compression (default `true`).
+    pub compress: bool = true
+    /// Maximum encoded byte length allowed (default `65535`).
+    pub max_len: u64 = MAX_DNS_MESSAGE_LEN
+}
+
+/// Returns default wire encoding options (compression enabled, 65,535-byte ceiling).
+pub fn EncodeOptions.default() -> EncodeOptions {
+    EncodeOptions {}
+}
+
+/// Encodes `msg` into RFC 1035 wire bytes with default options (name compression enabled).
+pub fn encode(msg: Message) -> Vec<u8> fails { Error } {
+    encode_with(msg, EncodeOptions.default())?
+}
+
+/// Encodes `msg` into RFC 1035 wire bytes using `options`.
+pub fn encode_with(msg: Message, options: EncodeOptions) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    encode_into(msg, options, mut out)?
+    out.into_vec()
+}
+
+/// Appends the RFC 1035 wire encoding of `msg` onto `out` using `options`.
+///
+/// Header counts (`qdcount`, `ancount`, `nscount`, `arcount`) are written from the actual
+/// section lengths so the wire packet is always structurally consistent.
+pub fn encode_into(msg: Message, options: EncodeOptions, mut out: std.bytes.Bytes) fails { Error } {
+    let start_len: u64 = out.len()
+    let qd: u64 = msg.questions.len()
+    let an: u64 = msg.answers.len()
+    let ns: u64 = msg.authorities.len()
+    let ar: u64 = msg.additionals.len()
+    if qd > 65535 { fail Error.TooManyRecords { section: "questions", count: qd } }
+    if an > 65535 { fail Error.TooManyRecords { section: "answers", count: an } }
+    if ns > 65535 { fail Error.TooManyRecords { section: "authorities", count: ns } }
+    if ar > 65535 { fail Error.TooManyRecords { section: "additionals", count: ar } }
+
+    // Write 12-byte header.
+    out.push_u16_be(msg.header.id)
+    out.push_u16_be(msg.header.flags.to_u16())
+    out.push_u16_be(qd.to_u16())
+    out.push_u16_be(an.to_u16())
+    out.push_u16_be(ns.to_u16())
+    out.push_u16_be(ar.to_u16())
+
+    let table: Map<Vec<u8>, u16> = Map.new()
+
+    // Question section.
+    for i in 0..qd {
+        let q = msg.questions[i]
+        encode_name_opt(q.name, options.compress, start_len, mut out, mut table)?
+        out.push_u16_be(q.rtype.code())
+        out.push_u16_be(q.rclass.code())
+    }
+
+    // Answer, Authority, Additional sections.
+    for i in 0..an {
+        encode_record(msg.answers[i], options.compress, start_len, mut out, mut table)?
+    }
+    for i in 0..ns {
+        encode_record(msg.authorities[i], options.compress, start_len, mut out, mut table)?
+    }
+    for i in 0..ar {
+        encode_record(msg.additionals[i], options.compress, start_len, mut out, mut table)?
+    }
+
+    let written: u64 = out.len() - start_len
+    if written > options.max_len {
+        out.truncate(start_len)
+        fail Error.MessageTooLarge { len: written, max: options.max_len }
+    }
+}
+
+priv fn encode_name_opt(name: Name, compress: bool, base_offset: u64, mut out: std.bytes.Bytes, mut table: Map<Vec<u8>, u16>) fails { Error } {
+    if compress {
+        name.encode_compressed_at(base_offset, mut out, mut table)?
+    } else {
+        name.encode_uncompressed(mut out)?
+    }
+}
+
+priv fn encode_record(rec: Record, compress: bool, base_offset: u64, mut out: std.bytes.Bytes, mut table: Map<Vec<u8>, u16>) fails { Error } {
+    encode_name_opt(rec.name, compress, base_offset, mut out, mut table)?
+    out.push_u16_be(rec.rtype.code())
+    out.push_u16_be(rec.rclass.code())
+    out.push_u32_be(rec.ttl)
+
+    // Reserve 2-byte RDLENGTH placeholder and patch after serializing RDATA.
+    let rdlen_pos: u64 = out.len()
+    out.push_u16_be(0)
+    let rdata_start: u64 = out.len()
+
+    match rec.rdata {
+        .A { addr } => {
+            let octs: [u8; 4] = addr.octets()
+            out.push_bytes(octs)
+        }
+        .AAAA { addr } => {
+            let octs: [u8; 16] = addr.octets()
+            out.push_bytes(octs)
+        }
+        .CNAME { target } => encode_name_opt(target, compress, base_offset, mut out, mut table)?
+        .NS { nsdname } => encode_name_opt(nsdname, compress, base_offset, mut out, mut table)?
+        .PTR { ptrdname } => encode_name_opt(ptrdname, compress, base_offset, mut out, mut table)?
+        .MX { preference, exchange } => {
+            out.push_u16_be(preference)
+            encode_name_opt(exchange, compress, base_offset, mut out, mut table)?
+        }
+        .TXT { strings } => {
+            for i in 0..strings.len() {
+                let seg: [u8] = strings[i].view_of()
+                if seg.len() > 255 {
+                    fail Error.InvalidRData { rtype: .TXT, at: out.len(), detail: "TXT character-string exceeds 255 bytes" }
+                }
+                out.push_byte(seg.len().to_u8())
+                out.push_bytes(seg)
+            }
+        }
+        .SOA { mname, rname, serial, refresh, retry, expire, minimum } => {
+            encode_name_opt(mname, compress, base_offset, mut out, mut table)?
+            encode_name_opt(rname, compress, base_offset, mut out, mut table)?
+            out.push_u32_be(serial)
+            out.push_u32_be(refresh)
+            out.push_u32_be(retry)
+            out.push_u32_be(expire)
+            out.push_u32_be(minimum)
+        }
+        .SRV { priority, weight, port, target } => {
+            out.push_u16_be(priority)
+            out.push_u16_be(weight)
+            out.push_u16_be(port)
+            // RFC 2782 / RFC 3597 §4: SRV Target MUST NOT be compressed on wire.
+            target.encode_uncompressed(mut out)?
+        }
+        .CAA { flags, tag, value } => {
+            let tag_bs: [u8] = tag
+            if tag_bs.len() == 0 || tag_bs.len() > 255 {
+                fail Error.InvalidRData { rtype: .CAA, at: out.len(), detail: "CAA tag length must be 1..=255" }
+            }
+            out.push_byte(flags)
+            out.push_byte(tag_bs.len().to_u8())
+            out.push_bytes(tag_bs)
+            out.push_bytes(value.view_of())
+        }
+        .OPT { options } => {
+            for i in 0..options.len() {
+                let opt = options[i]
+                let opt_len: u64 = opt.data.len()
+                if opt_len > 65535 {
+                    fail Error.InvalidRData { rtype: .OPT, at: out.len(), detail: "EDNS0 option exceeds 65535 bytes" }
+                }
+                out.push_u16_be(opt.code)
+                out.push_u16_be(opt_len.to_u16())
+                out.push_bytes(opt.data.view_of())
+            }
+        }
+        .Unknown { rtype: _, data } => {
+            out.push_bytes(data.view_of())
+        }
+    }
+
+    let rdlen: u64 = out.len() - rdata_start
+    if rdlen > 65535 {
+        fail Error.InvalidRData { rtype: rec.rtype, at: rdlen_pos, detail: "RDATA exceeds 65535 bytes" }
+    }
+    out.put_u16_be(rdlen_pos, rdlen.to_u16())
+}
+
+/// Reads an unsigned big-endian `u16` at `pos` within `limit`, failing `Truncated` if out of bounds.
+priv fn read_u16_be(bytes: [u8], pos: u64, limit: u64) -> u16 fails { Error } {
+    if pos > limit || limit - pos < 2 {
+        fail Error.Truncated { at: pos, need: 2 }
+    }
+    (bytes[pos].to_u16() << 8) | bytes[pos + 1].to_u16()
+}
+
+/// Reads an unsigned big-endian `u32` at `pos` within `limit`, failing `Truncated` if out of bounds.
+priv fn read_u32_be(bytes: [u8], pos: u64, limit: u64) -> u32 fails { Error } {
+    if pos > limit || limit - pos < 4 {
+        fail Error.Truncated { at: pos, need: 4 }
+    }
+    (bytes[pos].to_u32() << 24)
+        | (bytes[pos + 1].to_u32() << 16)
+        | (bytes[pos + 2].to_u32() << 8)
+        | bytes[pos + 3].to_u32()
+}
+
+/// Decodes a complete RFC 1035 / EDNS0 DNS wire message from `bytes`, failing with
+/// [[Error.TrailingBytes]] if unconsumed bytes remain after the message.
+///
+/// Never traps on arbitrary or malformed byte slices: every malformed header, truncated field,
+/// bad RDLENGTH, invalid label tag, or compression pointer cycle/forward-jump returns a typed [[Error]].
+pub fn decode(bytes: [u8]) -> Message fails { Error } {
+    let (msg, consumed): (Message, u64) = decode_prefix(bytes)?
+    if consumed < bytes.len() {
+        fail Error.TrailingBytes { at: consumed, remaining: bytes.len() - consumed }
+    }
+    msg
+}
+
+/// Decodes one RFC 1035 / EDNS0 DNS wire message from the start of `bytes`, returning `(message, consumed)`.
+pub fn decode_prefix(bytes: [u8]) -> (Message, u64) fails { Error } {
+    let n: u64 = bytes.len()
+    if n < DNS_HEADER_LEN {
+        fail Error.Truncated { at: 0, need: DNS_HEADER_LEN }
+    }
+    let id: u16 = read_u16_be(bytes, 0, n)?
+    let flags_raw: u16 = read_u16_be(bytes, 2, n)?
+    let qdcount: u16 = read_u16_be(bytes, 4, n)?
+    let ancount: u16 = read_u16_be(bytes, 6, n)?
+    let nscount: u16 = read_u16_be(bytes, 8, n)?
+    let arcount: u16 = read_u16_be(bytes, 10, n)?
+
+    let header = Header {
+        id
+        flags: Flags.from_u16(flags_raw)
+        qdcount
+        ancount
+        nscount
+        arcount
+    }
+
+    // Cap preallocation to what can physically fit in `bytes` (minimum 5 bytes/question, 11 bytes/RR)
+    // so a malicious header with count=65535 on a 12-byte packet cannot trigger huge allocations.
+    let rem_after_hdr: u64 = n - DNS_HEADER_LEN
+    let qd_cap: u64 = std.num.min<u64>(qdcount.to_u64(), rem_after_hdr / 5)
+    let an_cap: u64 = std.num.min<u64>(ancount.to_u64(), rem_after_hdr / 11)
+    let ns_cap: u64 = std.num.min<u64>(nscount.to_u64(), rem_after_hdr / 11)
+    let ar_cap: u64 = std.num.min<u64>(arcount.to_u64(), rem_after_hdr / 11)
+
+    let pos: u64 = DNS_HEADER_LEN
+    let questions: Vec<Question> = Vec.with_capacity<Question>(qd_cap)
+    for _ in 0..qdcount.to_u64() {
+        let (name, after_name): (Name, u64) = decode_name_bounded(bytes, pos, n)?
+        let rtype_code: u16 = read_u16_be(bytes, after_name, n)?
+        let rclass_code: u16 = read_u16_be(bytes, after_name + 2, n)?
+        questions.push(Question {
+            name
+            rtype: RecordType.from_code(rtype_code)
+            rclass: Class.from_code(rclass_code)
+        })
+        pos = after_name + 4
+    }
+
+    let answers: Vec<Record> = Vec.with_capacity<Record>(an_cap)
+    for _ in 0..ancount.to_u64() {
+        let (rec, next_pos): (Record, u64) = decode_record(bytes, pos, n)?
+        answers.push(move rec)
+        pos = next_pos
+    }
+
+    let authorities: Vec<Record> = Vec.with_capacity<Record>(ns_cap)
+    for _ in 0..nscount.to_u64() {
+        let (rec, next_pos): (Record, u64) = decode_record(bytes, pos, n)?
+        authorities.push(move rec)
+        pos = next_pos
+    }
+
+    let additionals: Vec<Record> = Vec.with_capacity<Record>(ar_cap)
+    for _ in 0..arcount.to_u64() {
+        let (rec, next_pos): (Record, u64) = decode_record(bytes, pos, n)?
+        additionals.push(move rec)
+        pos = next_pos
+    }
+
+    (Message { header, questions, answers, authorities, additionals }, pos)
+}
+
+priv fn decode_record(bytes: [u8], offset: u64, pkt_len: u64) -> (Record, u64) fails { Error } {
+    let (name, after_name): (Name, u64) = decode_name_bounded(bytes, offset, pkt_len)?
+    if after_name > pkt_len || pkt_len - after_name < 10 {
+        fail Error.Truncated { at: after_name, need: 10 }
+    }
+    let rtype_code: u16 = read_u16_be(bytes, after_name, pkt_len)?
+    let rclass_code: u16 = read_u16_be(bytes, after_name + 2, pkt_len)?
+    let ttl: u32 = read_u32_be(bytes, after_name + 4, pkt_len)?
+    let rdlen: u64 = read_u16_be(bytes, after_name + 8, pkt_len)?.to_u64()
+    let rdata_start: u64 = after_name + 10
+    if rdlen > pkt_len - rdata_start {
+        fail Error.Truncated { at: rdata_start, need: rdlen }
+    }
+    let rdata_end: u64 = rdata_start + rdlen
+    let rtype: RecordType = RecordType.from_code(rtype_code)
+    let rclass: Class = Class.from_code(rclass_code)
+    let rdata: RData = decode_rdata(bytes, rtype, rtype_code, rdata_start, rdata_end)?
+    (Record { name, rtype, rclass, ttl, rdata }, rdata_end)
+}
+
+priv fn decode_rdata(bytes: [u8], rtype: RecordType, raw_code: u16, start: u64, end: u64) -> RData fails { Error } {
+    let len: u64 = end - start
+    match rtype {
+        .A => {
+            if len != 4 {
+                fail Error.InvalidRData { rtype: .A, at: start, detail: "A record RDATA must be 4 bytes" }
+            }
+            let octs: [u8; 4] = [bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]]
+            .A { addr: std.sys.Ipv4Addr.from_octets(octs) }
+        }
+        .AAAA => {
+            if len != 16 {
+                fail Error.InvalidRData { rtype: .AAAA, at: start, detail: "AAAA record RDATA must be 16 bytes" }
+            }
+            let octs: [u8; 16] = [0; 16]
+            for i in 0..16 {
+                octs[i] = bytes[start + i]
+            }
+            .AAAA { addr: std.sys.Ipv6Addr.from_octets(octs) }
+        }
+        .CNAME => {
+            let (target, next): (Name, u64) = decode_name_bounded(bytes, start, end)?
+            if next != end {
+                fail Error.InvalidRData { rtype: .CNAME, at: next, detail: "trailing bytes in CNAME RDATA" }
+            }
+            .CNAME { target }
+        }
+        .NS => {
+            let (nsdname, next): (Name, u64) = decode_name_bounded(bytes, start, end)?
+            if next != end {
+                fail Error.InvalidRData { rtype: .NS, at: next, detail: "trailing bytes in NS RDATA" }
+            }
+            .NS { nsdname }
+        }
+        .PTR => {
+            let (ptrdname, next): (Name, u64) = decode_name_bounded(bytes, start, end)?
+            if next != end {
+                fail Error.InvalidRData { rtype: .PTR, at: next, detail: "trailing bytes in PTR RDATA" }
+            }
+            .PTR { ptrdname }
+        }
+        .MX => {
+            if len < 3 {
+                fail Error.InvalidRData { rtype: .MX, at: start, detail: "MX RDATA too short" }
+            }
+            let preference: u16 = read_u16_be(bytes, start, end)?
+            let (exchange, next): (Name, u64) = decode_name_bounded(bytes, start + 2, end)?
+            if next != end {
+                fail Error.InvalidRData { rtype: .MX, at: next, detail: "trailing bytes in MX RDATA" }
+            }
+            .MX { preference, exchange }
+        }
+        .TXT => {
+            let strings: Vec<Vec<u8>> = []
+            let pos: u64 = start
+            while pos < end {
+                let slen: u64 = bytes[pos].to_u64()
+                pos += 1
+                if slen > end - pos {
+                    fail Error.InvalidRData { rtype: .TXT, at: pos - 1, detail: "TXT character-string truncated" }
+                }
+                let seg: Vec<u8> = Vec.with_capacity<u8>(slen)
+                seg.push_bytes(bytes[pos..pos + slen])
+                strings.push(move seg)
+                pos += slen
+            }
+            .TXT { strings }
+        }
+        .SOA => {
+            let (mname, p1): (Name, u64) = decode_name_bounded(bytes, start, end)?
+            let (rname, p2): (Name, u64) = decode_name_bounded(bytes, p1, end)?
+            if end - p2 != 20 {
+                fail Error.InvalidRData { rtype: .SOA, at: p2, detail: "SOA RDATA must end with 20 bytes of timers" }
+            }
+            let serial: u32 = read_u32_be(bytes, p2, end)?
+            let refresh: u32 = read_u32_be(bytes, p2 + 4, end)?
+            let retry: u32 = read_u32_be(bytes, p2 + 8, end)?
+            let expire: u32 = read_u32_be(bytes, p2 + 12, end)?
+            let minimum: u32 = read_u32_be(bytes, p2 + 16, end)?
+            .SOA { mname, rname, serial, refresh, retry, expire, minimum }
+        }
+        .SRV => {
+            if len < 7 {
+                fail Error.InvalidRData { rtype: .SRV, at: start, detail: "SRV RDATA too short" }
+            }
+            let priority: u16 = read_u16_be(bytes, start, end)?
+            let weight: u16 = read_u16_be(bytes, start + 2, end)?
+            let port: u16 = read_u16_be(bytes, start + 4, end)?
+            let (target, next): (Name, u64) = decode_name_bounded(bytes, start + 6, end)?
+            if next != end {
+                fail Error.InvalidRData { rtype: .SRV, at: next, detail: "trailing bytes in SRV RDATA" }
+            }
+            .SRV { priority, weight, port, target }
+        }
+        .CAA => {
+            if len < 2 {
+                fail Error.InvalidRData { rtype: .CAA, at: start, detail: "CAA RDATA too short" }
+            }
+            let flags: u8 = bytes[start]
+            let tag_len: u64 = bytes[start + 1].to_u64()
+            if tag_len == 0 || 2 + tag_len > len {
+                fail Error.InvalidRData { rtype: .CAA, at: start + 1, detail: "invalid CAA tag length" }
+            }
+            let tag: str = try {
+                std.text.from_utf8_slice(bytes[start + 2..start + 2 + tag_len])?
+            } catch {
+                std.Malformed { at } => fail Error.InvalidText { at: start + 2 + at, detail: "CAA tag is not valid UTF-8" }
+            }
+            let val_start: u64 = start + 2 + tag_len
+            let value: Vec<u8> = Vec.with_capacity<u8>(end - val_start)
+            value.push_bytes(bytes[val_start..end])
+            .CAA { flags, tag, value }
+        }
+        .OPT => {
+            let options: Vec<EdnsOption> = []
+            let pos: u64 = start
+            while pos < end {
+                if end - pos < 4 {
+                    fail Error.InvalidRData { rtype: .OPT, at: pos, detail: "truncated EDNS0 option header" }
+                }
+                let code: u16 = read_u16_be(bytes, pos, end)?
+                let olen: u64 = read_u16_be(bytes, pos + 2, end)?.to_u64()
+                pos += 4
+                if olen > end - pos {
+                    fail Error.InvalidRData { rtype: .OPT, at: pos - 2, detail: "truncated EDNS0 option payload" }
+                }
+                let data: Vec<u8> = Vec.with_capacity<u8>(olen)
+                data.push_bytes(bytes[pos..pos + olen])
+                options.push(EdnsOption { code, data })
+                pos += olen
+            }
+            .OPT { options }
+        }
+        .ANY | .Unknown(_) => {
+            let data: Vec<u8> = Vec.with_capacity<u8>(len)
+            data.push_bytes(bytes[start..end])
+            .Unknown { rtype: raw_code, data }
+        }
+    }
+}
+
+/// Wraps a raw DNS wire message in RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length framing.
+pub fn encode_tcp_frame(wire: [u8]) -> Vec<u8> fails { Error } {
+    let len: u64 = wire.len()
+    if len == 0 {
+        fail Error.Truncated { at: 0, need: DNS_HEADER_LEN }
+    }
+    if len > MAX_DNS_MESSAGE_LEN {
+        fail Error.MessageTooLarge { len, max: MAX_DNS_MESSAGE_LEN }
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + len)
+    out.push_u16_be(len.to_u16())
+    out.push_bytes(wire)
+    out.into_vec()
+}
+
+/// Extracts one 2-byte big-endian length-prefixed DNS frame from `bytes`, returning `(payload, consumed)`.
+pub fn decode_tcp_frame(bytes: [u8]) -> (Vec<u8>, u64) fails { Error } {
+    if bytes.len() < 2 {
+        fail Error.Truncated { at: 0, need: 2 }
+    }
+    let frame_len: u64 = read_u16_be(bytes, 0, bytes.len())?.to_u64()
+    if frame_len == 0 {
+        fail Error.Truncated { at: 2, need: DNS_HEADER_LEN }
+    }
+    if bytes.len() - 2 < frame_len {
+        fail Error.Truncated { at: 2, need: frame_len }
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(frame_len)
+    payload.push_bytes(bytes[2..2 + frame_len])
+    (payload, 2 + frame_len)
+}

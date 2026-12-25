@@ -1,0 +1,9 @@
+/// `blood-dns` workspace: pure-Blood DNS wire codec, async resolver (UDP/TCP/DoT),
+/// RFC 8484 DoH transport, and runnable examples.
+Workspace {
+    toolchain: "0.0.22"
+    members: ["pkg/wire", "pkg/dns", "pkg/doh", "examples"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

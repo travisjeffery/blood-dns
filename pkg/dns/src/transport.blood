@@ -1,0 +1,586 @@
+/// DNS network transports: UDP with retry and TCP fallback, TCP (RFC 1035 §4.2.2),
+/// and DoT (RFC 7858 TLS 1.3 via `pkg/tls` and `pkg/tls/io`), plus the pluggable `Transport` service.
+namespace dns
+
+/// Pluggable DNS query/response exchange service.
+///
+/// Provide [[SystemTransport]] for UDP/TCP/DoT, `dns.doh.DohTransport` for RFC 8484 DoH,
+/// or a custom test layer.
+pub shareable service Transport {
+    /// Sends `query` to an upstream and returns the decoded DNS response message.
+    fn exchange(query: dns.wire.Message) -> dns.wire.Message fails { Error }
+}
+
+priv const POLL_TOK_SOCK: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn deadline_from_ms(now_ns: u64, timeout_ms: u64) -> u64 {
+    let add_ns: u64 = if timeout_ms > std.u64.MAX / 1_000_000 {
+        std.u64.MAX
+    } else {
+        timeout_ms * 1_000_000
+    }
+    std.u64.saturating_add(now_ns, add_ns)
+}
+
+priv fn remaining_ns(now_ns: u64, deadline_ns: u64) -> u64 fails { Error } {
+    if now_ns >= deadline_ns {
+        fail Error.Timeout
+    }
+    deadline_ns - now_ns
+}
+
+priv fn wait_fd_ready(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    try {
+        std.sys.Poll.modify_fd(mut poller, fd, POLL_TOK_SOCK, interest)?
+    } catch {
+        err => fail Error.Io(err)
+    }
+    loop {
+        let rem: u64 = remaining_ns(std.sys.Clock.now(), deadline_ns)?
+        let got: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(rem))?
+        } catch {
+            err => fail Error.Io(err)
+        }
+        if got > 0 {
+            break
+        }
+        if !poller.was_interrupted() {
+            // Confirm monotonic clock past deadline before reporting timeout (guards against
+            // short sleeps or virtual clock steps).
+            if std.sys.Clock.now() >= deadline_ns {
+                fail Error.Timeout
+            }
+            fail Error.Timeout
+        }
+    }
+}
+
+priv fn encode_wire(query: dns.wire.Message) -> Vec<u8> fails { Error } {
+    try {
+        dns.wire.encode(query)?
+    } catch {
+        err => fail Error.Wire(err)
+    }
+}
+
+priv fn encode_framed(query: dns.wire.Message) -> Vec<u8> fails { Error } {
+    let raw: Vec<u8> = encode_wire(query)?
+    try {
+        dns.wire.encode_tcp_frame(raw)?
+    } catch {
+        err => fail Error.Wire(err)
+    }
+}
+
+priv fn decode_and_validate(query: dns.wire.Message, raw: [u8]) -> dns.wire.Message fails { Error } {
+    let resp: dns.wire.Message = try {
+        dns.wire.decode(raw)?
+    } catch {
+        err => fail Error.Wire(err)
+    }
+    try {
+        dns.wire.validate_response(query, resp)?
+    } catch {
+        err => fail Error.Validation(err)
+    }
+    resp
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+/// Non-blocking TCP dial to `addr` bounded by `deadline_ns`, returning a connected non-blocking `Fd`.
+priv fn tcp_connect_deadline(
+    addr: std.sys.SocketAddr,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let started: std.os.TcpConnectStart = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => fail Error.Io(err)
+    }
+    match move started {
+        .Connected { fd } => {
+            try {
+                std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), POLL_TOK_SOCK, std.sys.Interest.of(.Readable))?
+            } catch {
+                err => {
+                    close_fd_quiet(move fd)
+                    fail Error.Io(err)
+                }
+            }
+            fd
+        }
+        .InProgress { fd } => {
+            let ok: Result<(), Error> = try {
+                try {
+                    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), POLL_TOK_SOCK, std.sys.Interest.of(.Writable))?
+                } catch {
+                    err => fail Error.Io(err)
+                }
+                wait_fd_ready(mut poller, std.os.Fd.borrow(fd), std.sys.Interest.of(.Writable), mut events, deadline_ns)?
+                try {
+                    std.sys.Net.connect_finish(fd)?
+                } catch {
+                    err => fail Error.Io(err)
+                }
+            }
+            match ok {
+                .Ok(_) => fd
+                .Err(err) => {
+                    std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd)) ?? ()
+                    close_fd_quiet(move fd)
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Sends a DNS query over UDP to `addr` with per-attempt `timeout_ms` and `retries`.
+///
+/// Validates response ID, QR flag, and question; ignores mismatched or malformed datagrams
+/// while waiting for the deadline. When `tcp_fallback` is `true` and a valid reply sets the
+/// `TC` (truncated) bit, transparently retries the query over TCP (`exchange_tcp`).
+pub fn exchange_udp(
+    addr: std.sys.SocketAddr,
+    query: dns.wire.Message,
+    timeout_ms: u64,
+    retries: u8,
+    tcp_fallback: bool,
+) -> dns.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let wire: Vec<u8> = encode_wire(query)?
+    let recv_cap: u64 = match query.edns0() {
+        .Some(e) => if e.udp_payload_size > dns.wire.MAX_UDP_PAYLOAD_LEGACY { e.udp_payload_size.to_u64() } else { 512 }
+        .None => 512
+    }
+    // Always allow at least 4096 bytes when receiving EDNS0 responses, capped at 65535.
+    let buf_cap: u64 = if recv_cap < 4096 { 4096 } else { recv_cap }
+
+    let truncated_retry: bool = false
+    let outcome: Option<dns.wire.Message> = {
+        let fd: std.os.Fd = try {
+            std.sys.Net.socket(addr.family(), .Datagram)?
+        } catch {
+            err => fail Error.Io(err)
+        }
+        defer close_fd_quiet(move fd)
+
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            let bind_addr = match addr.family() {
+                .V4 => std.sys.SocketAddr.unspecified(0)
+                .V6 => std.sys.SocketAddr.unspecified_v6(0)
+            }
+            std.sys.Net.bind(fd, bind_addr)?
+        } catch {
+            err => fail Error.Io(err)
+        }
+
+        let poller: std.sys.Poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            err => fail Error.Io(err)
+        }
+        defer close_poller_quiet(mut poller)
+
+        try {
+            std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), POLL_TOK_SOCK, std.sys.Interest.of(.Readable))?
+        } catch {
+            err => fail Error.Io(err)
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+        let rx = std.bytes.Bytes.with_capacity(buf_cap)
+        let total_attempts: u64 = retries.to_u64() + 1
+        let found: Option<dns.wire.Message> = .None
+
+        for _attempt in 0..total_attempts {
+            let deadline_ns: u64 = deadline_from_ms(std.sys.Clock.now(), timeout_ms)
+            try {
+                let _ = std.sys.Net.send_to(fd, addr, wire)?
+            } catch {
+                err => fail Error.Io(err)
+            }
+
+            // Wait for a matching valid response until this attempt's deadline expires.
+            let attempt_timed_out: bool = false
+            while !attempt_timed_out {
+                rx.clear()
+                let recv_res: Result<std.sys.DatagramInfo, std.sys.IoError> =
+                    try std.sys.Net.recv_from(fd, mut rx, buf_cap)
+                match recv_res {
+                    .Ok(info) => {
+                        if info.len == 0 {
+                            continue
+                        }
+                        if (try decode_and_validate(query, rx.view_of())).ok() is .Some(resp) {
+                            if resp.header.flags.tc && tcp_fallback {
+                                truncated_retry = true
+                            } else {
+                                found = .Some(move resp)
+                            }
+                            break
+                        }
+                        // Mismatched ID/question or malformed packet: discard and keep waiting.
+                    }
+                    .Err(io_err) => {
+                        if io_err.kind is .WouldBlock {
+                            let waited: Result<(), Error> = try wait_fd_ready(
+                                mut poller,
+                                std.os.Fd.borrow(fd),
+                                std.sys.Interest.of(.Readable),
+                                mut events,
+                                deadline_ns,
+                            )
+                            match waited {
+                                .Ok(_) => ()
+                                .Err(Error.Timeout) => { attempt_timed_out = true }
+                                .Err(other) => fail other
+                            }
+                        } else if !io_err.is_interrupted() {
+                            fail Error.Io(io_err)
+                        }
+                    }
+                }
+            }
+            if found is .Some(_) || truncated_retry {
+                break
+            }
+        }
+        found
+    }
+
+    if truncated_retry {
+        return exchange_tcp(addr, query, timeout_ms)?
+    }
+    match outcome {
+        .Some(resp) => resp
+        .None => fail Error.Timeout
+    }
+}
+
+/// Sends a DNS query over TCP to `addr` using RFC 1035 §4.2.2 2-byte length framing,
+/// bounded by `timeout_ms`.
+pub fn exchange_tcp(
+    addr: std.sys.SocketAddr,
+    query: dns.wire.Message,
+    timeout_ms: u64,
+) -> dns.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let frame: Vec<u8> = encode_framed(query)?
+    let tx: std.bytes.Bytes = std.bytes.Bytes.from_vec(move frame)
+    let deadline_ns: u64 = deadline_from_ms(std.sys.Clock.now(), timeout_ms)
+
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail Error.Io(err)
+    }
+    defer close_poller_quiet(mut poller)
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+    let fd: std.os.Fd = tcp_connect_deadline(addr, mut poller, mut events, deadline_ns)?
+    defer close_fd_quiet(move fd)
+
+    // Send full length-prefixed query.
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, sent)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail Error.Protocol { detail: "TCP connection closed while sending DNS query" }
+                }
+                sent += n
+            }
+            .Err(io_err) => {
+                if io_err.kind is .WouldBlock {
+                    wait_fd_ready(mut poller, std.os.Fd.borrow(fd), std.sys.Interest.of(.Writable), mut events, deadline_ns)?
+                } else if !io_err.is_interrupted() {
+                    fail Error.Io(io_err)
+                }
+            }
+        }
+    }
+
+    // Read 2-byte length prefix and full DNS response body.
+    let rx = std.bytes.Bytes.with_capacity(514)
+    let expected_total: Option<u64> = .None
+    loop {
+        if expected_total is .None && rx.len() >= 2 {
+            let hdr: [u8] = rx.view_of()
+            let msg_len: u64 = ((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64()
+            if msg_len == 0 {
+                fail Error.Protocol { detail: "TCP DNS response declared zero length" }
+            }
+            expected_total = .Some(2 + msg_len)
+        }
+        if expected_total is .Some(total) && rx.len() >= total {
+            break
+        }
+        let want: u64 = match expected_total {
+            .Some(total) => total - rx.len()
+            .None => 514
+        }
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, want)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail Error.Protocol { detail: "unexpected EOF while reading TCP DNS response" }
+                }
+            }
+            .Err(io_err) => {
+                if io_err.kind is .WouldBlock {
+                    wait_fd_ready(mut poller, std.os.Fd.borrow(fd), std.sys.Interest.of(.Readable), mut events, deadline_ns)?
+                } else if !io_err.is_interrupted() {
+                    fail Error.Io(io_err)
+                }
+            }
+        }
+    }
+
+    let (payload, _consumed): (Vec<u8>, u64) = try {
+        dns.wire.decode_tcp_frame(rx.view_of())?
+    } catch {
+        err => fail Error.Wire(err)
+    }
+    decode_and_validate(query, payload)?
+}
+
+priv fn random_tls_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail Error.Os(err)
+    }
+    if raw.len() != 32 {
+        fail Error.Protocol { detail: "OS random source returned short TLS seed" }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+/// Sends a DNS query over TLS 1.3 (DoT, RFC 7858) to `addr` using `pkg/tls` and `pkg/tls/io`.
+///
+/// Verifies the server certificate chain against `roots` (or system roots via `tls.TrustStore.system`
+/// when `roots` is `None`) and validates `server_name` (DNS name or IP SAN).
+///
+/// Note: Blood's `pkg/tls` is pre-alpha and unaudited — see README before production use.
+pub fn exchange_dot(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    roots: Option<tls.TrustStore>,
+    query: dns.wire.Message,
+    timeout_ms: u64,
+) -> dns.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let sni: tls.ServerName = try {
+        tls.ServerName.parse(server_name)?
+    } catch {
+        tls.BadServerName { .. } => fail Error.BadServerName { name: server_name.clone() }
+    }
+    let trust: tls.TrustStore = match roots {
+        .Some(custom) => custom.clone()
+        .None => try {
+            tls.TrustStore.system()?
+        } catch {
+            err => fail Error.Tls(err)
+        }
+    }
+    let frame: Vec<u8> = encode_framed(query)?
+    let seed: [u8; 32] = random_tls_seed()?
+    let wall_now: std.time.Timestamp = std.sys.Clock.wall()
+    let deadline_ns: u64 = deadline_from_ms(std.sys.Clock.now(), timeout_ms)
+
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail Error.Io(err)
+    }
+    defer close_poller_quiet(mut poller)
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+    let fd: std.os.Fd = tcp_connect_deadline(addr, mut poller, mut events, deadline_ns)?
+
+    let cfg = tls.ClientConfig {
+        server_name: sni
+        roots: trust
+        alpn: ["dot"]
+    }
+    // Drive TLS 1.3 handshake to completion under deadline.
+    let stream: tls.io.Stream = loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, wall_now)) {
+        if std.sys.Clock.now() >= deadline_ns {
+            hs.close()
+            fail Error.Timeout
+        }
+        let step_res: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break stream
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let waited: Result<(), Error> = try wait_fd_ready(mut poller, waiting.borrow_fd(), interest, mut events, deadline_ns)
+                if waited is .Err(err) {
+                    waiting.close()
+                    fail err
+                }
+                continue(waiting)
+            }
+            .Err(tls_err) => fail Error.Tls(tls_err)
+        }
+    }
+
+    // Write length-prefixed DNS query over the TLS 1.3 stream.
+    let stream_after_write: tls.io.Stream = loop (cur: tls.io.Stream = stream) {
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(frame.view_of())
+        match flow {
+            .Moved { .. } => break next
+            .Blocked => {
+                let waited: Result<(), Error> = try wait_fd_ready(mut poller, next.borrow_fd(), std.sys.Interest.of(.Writable), mut events, deadline_ns)
+                if waited is .Err(err) {
+                    next.close()
+                    fail err
+                }
+                continue(next)
+            }
+            .Ended => {
+                next.close()
+                fail Error.Protocol { detail: "TLS stream closed while writing DNS query" }
+            }
+            .Failed { error } => {
+                next.close()
+                fail Error.Tls(error)
+            }
+        }
+    }
+
+    // Flush any remaining ciphertext before waiting for response.
+    let stream_flushed: tls.io.Stream = loop (cur: tls.io.Stream = stream_after_write) {
+        if !cur.wants_write() {
+            break cur
+        }
+        match cur.flush() {
+            .Done => break cur
+            .Pending => {
+                let waited: Result<(), Error> = try wait_fd_ready(mut poller, cur.borrow_fd(), std.sys.Interest.of(.Writable), mut events, deadline_ns)
+                if waited is .Err(err) {
+                    cur.close()
+                    fail err
+                }
+                continue(cur)
+            }
+            .Failed { error } => {
+                cur.close()
+                fail Error.Tls(error)
+            }
+        }
+    }
+
+    // Read length-prefixed DNS response plaintext from the TLS stream.
+    let plain = std.bytes.Bytes.with_capacity(514)
+    let expected_total: Option<u64> = .None
+    let final_stream: tls.io.Stream = loop (cur: tls.io.Stream = stream_flushed) {
+        if expected_total is .None && plain.len() >= 2 {
+            let hdr: [u8] = plain.view_of()
+            let msg_len: u64 = ((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64()
+            if msg_len == 0 {
+                cur.close()
+                fail Error.Protocol { detail: "DoT DNS response declared zero length" }
+            }
+            expected_total = .Some(2 + msg_len)
+        }
+        if expected_total is .Some(total) && plain.len() >= total {
+            break cur
+        }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        match flow {
+            .Moved { .. } => continue(next)
+            .Blocked => {
+                let interest = if next.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let waited: Result<(), Error> = try wait_fd_ready(mut poller, next.borrow_fd(), interest, mut events, deadline_ns)
+                if waited is .Err(err) {
+                    next.close()
+                    fail err
+                }
+                continue(next)
+            }
+            .Ended => {
+                if expected_total is .Some(total) && plain.len() >= total {
+                    break next
+                }
+                next.close()
+                fail Error.Protocol { detail: "DoT peer sent close_notify before DNS response completed" }
+            }
+            .Failed { error } => {
+                next.close()
+                fail Error.Tls(error)
+            }
+        }
+    }
+
+    let _ = final_stream.shutdown_write().close()
+
+    let (payload, _consumed): (Vec<u8>, u64) = try {
+        dns.wire.decode_tcp_frame(plain.view_of())?
+    } catch {
+        err => fail Error.Wire(err)
+    }
+    decode_and_validate(query, payload)?
+}
+
+/// Sends `query` to a single configured [[Upstream]] using `config` timeouts, retries, and TLS roots.
+pub fn exchange_upstream(
+    upstream: Upstream,
+    query: dns.wire.Message,
+    config: Config,
+) -> dns.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match upstream {
+        .Udp { addr } => exchange_udp(addr, query, config.timeout_ms, config.retries, config.tcp_fallback)?
+        .Tcp { addr } => exchange_tcp(addr, query, config.timeout_ms)?
+        .Dot { addr, server_name } => exchange_dot(addr, server_name, config.dot_roots, query, config.timeout_ms)?
+    }
+}
+
+/// Production [[Transport]] layer that tries each upstream in `config.servers` in order.
+pub layer SystemTransport(config: Config): Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn exchange(query: dns.wire.Message) -> dns.wire.Message fails { Error } {
+        if config.servers.len() == 0 {
+            fail Error.NoServers
+        }
+        let last_err: Option<Error> = .None
+        for i in 0..config.servers.len() {
+            match try exchange_upstream(config.servers[i], query, config) {
+                .Ok(resp) => return resp
+                .Err(err) => { last_err = .Some(move err) }
+            }
+        }
+        match last_err {
+            .Some(err) => fail err
+            .None => fail Error.NoServers
+        }
+    }
+}

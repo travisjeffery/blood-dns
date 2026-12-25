@@ -1,0 +1,360 @@
+/// High-level DNS resolver: query construction, CNAME chain following, TTL caching,
+/// typed record lookups, RFC 2782 SRV service discovery, and concurrent batch resolution.
+namespace dns
+
+/// Generates a 16-bit transaction ID from `std.sys.Random`.
+pub fn random_query_id() -> u16 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(2)?
+    } catch {
+        err => fail Error.Os(err)
+    }
+    if raw.len() != 2 {
+        fail Error.Protocol { detail: "OS random source returned fewer than 2 bytes" }
+    }
+    (raw[0].to_u16() << 8) | raw[1].to_u16()
+}
+
+/// Creates a new HashDoS-safe [[dns.wire.Cache]] keyed from `std.sys.Random`.
+pub fn new_cache(config: dns.wire.CacheConfig) -> dns.wire.Cache needs { std.sys.Random } fails { Error } {
+    let key: std.crypto.SipKey = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        err => fail Error.Os(err)
+    }
+    dns.wire.Cache.with_key(config, key)
+}
+
+/// Builds a single DNS query message for `(name, rtype)` with a random ID and `config.edns0`.
+pub fn build_query(name: dns.wire.Name, rtype: dns.wire.RecordType, config: Config) -> dns.wire.Message needs { std.sys.Random } fails { Error } {
+    let id: u16 = random_query_id()?
+    match config.edns0 {
+        .Some(edns) => dns.wire.Message.query_edns(id, name.clone(), rtype, edns)
+        .None => dns.wire.Message.query(id, name.clone(), rtype)
+    }
+}
+
+/// Sends a single DNS query through the active [[Transport]] layer and validates the response.
+pub fn query_with_transport(
+    name: dns.wire.Name,
+    rtype: dns.wire.RecordType,
+    config: Config,
+) -> dns.wire.Message needs { Transport, std.sys.Random } fails { Error } {
+    let q: dns.wire.Message = build_query(name, rtype, config)?
+    let resp: dns.wire.Message = Transport.exchange(q)?
+    try {
+        dns.wire.validate_response(q, resp)?
+    } catch {
+        err => fail Error.Validation(err)
+    }
+    resp
+}
+
+/// Returns `true` if `answers` contains at least one record of `rtype` (or `rtype == .ANY`).
+priv fn has_target_record(answers: [dns.wire.Record], rtype: dns.wire.RecordType) -> bool {
+    if rtype is .ANY {
+        return answers.len() > 0
+    }
+    for i in 0..answers.len() {
+        if answers[i].rtype == rtype {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the CNAME target for `owner` in `answers`, if present.
+priv fn find_cname_target(answers: [dns.wire.Record], owner: dns.wire.Name) -> Option<dns.wire.Name> {
+    for i in 0..answers.len() {
+        if dns.wire.Name.eq_ignore_case(answers[i].name, owner) {
+            if answers[i].rdata is .CNAME { target } {
+                return .Some(target.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks whether `visited` already contains `candidate` (case-insensitively).
+priv fn visited_contains(visited: [dns.wire.Name], candidate: dns.wire.Name) -> bool {
+    for i in 0..visited.len() {
+        if dns.wire.Name.eq_ignore_case(visited[i], candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `(name, rtype)` through the active [[Transport]] layer, following CNAME chains
+/// up to `config.max_cname_hops` while detecting cycles.
+///
+/// Fails with [[Error.ResponseError]] on non-`NoError` RCODEs and [[Error.CnameLoop]] if a
+/// CNAME cycle or hop limit is exceeded.
+pub fn resolve_with_transport(
+    name: dns.wire.Name,
+    rtype: dns.wire.RecordType,
+    config: Config,
+) -> dns.wire.Message needs { Transport, std.sys.Random } fails { Error } {
+    let visited: Vec<dns.wire.Name> = [name.clone()]
+    let accumulated_answers: Vec<dns.wire.Record> = []
+    let current: dns.wire.Name = name.clone()
+    let hops: u64 = 0
+
+    loop {
+        let resp: dns.wire.Message = query_with_transport(current, rtype, config)?
+        let rcode: dns.wire.RCode = resp.effective_rcode()
+        if !(rcode is .NoError) {
+            fail Error.ResponseError { rcode }
+        }
+        // If the caller asked for CNAME/ANY directly, or the answer already contains the target type, return.
+        if (rtype is .CNAME) || (rtype is .ANY) || has_target_record(resp.answers.view_of(), rtype) {
+            if accumulated_answers.len() == 0 {
+                return resp
+            }
+            for i in 0..resp.answers.len() {
+                accumulated_answers.push(resp.answers[i].clone())
+            }
+            let merged = dns.wire.Message {
+                header: dns.wire.Header { ancount: accumulated_answers.len().to_u16(), ..resp.header }
+                questions: resp.questions
+                answers: accumulated_answers
+                authorities: resp.authorities
+                additionals: resp.additionals
+            }
+            return merged
+        }
+        // Follow CNAME chain if present in answers (handles both single-hop and multi-hop inline CNAMEs).
+        let next_name: Option<dns.wire.Name> = {
+            let probe: dns.wire.Name = current.clone()
+            let stepped: bool = false
+            loop {
+                match find_cname_target(resp.answers.view_of(), probe) {
+                    .Some(target) => {
+                        if visited_contains(visited.view_of(), target) {
+                            fail Error.CnameLoop { name: target.to_ascii(), hops: hops + 1 }
+                        }
+                        hops += 1
+                        if hops > config.max_cname_hops.to_u64() {
+                            fail Error.CnameLoop { name: target.to_ascii(), hops }
+                        }
+                        visited.push(target.clone())
+                        probe = move target
+                        stepped = true
+                    }
+                    .None => break
+                }
+            }
+            if stepped { .Some(move probe) } else { .None }
+        }
+        match next_name {
+            .Some(target) => {
+                for i in 0..resp.answers.len() {
+                    accumulated_answers.push(resp.answers[i].clone())
+                }
+                current = move target
+            }
+            .None => {
+                // NODATA response (NoError, no CNAME, no matching records).
+                if accumulated_answers.len() == 0 {
+                    return resp
+                }
+                let merged = dns.wire.Message {
+                    header: dns.wire.Header { ancount: accumulated_answers.len().to_u16(), ..resp.header }
+                    questions: resp.questions
+                    answers: accumulated_answers
+                    authorities: resp.authorities
+                    additionals: resp.additionals
+                }
+                return merged
+            }
+        }
+    }
+}
+
+/// Resolves `(name, rtype)` using `cache` first, falling back to [[resolve_with_transport]] on
+/// miss or expiration and storing cacheable responses back into `cache`.
+pub fn resolve_cached(
+    mut cache: dns.wire.Cache,
+    name: dns.wire.Name,
+    rtype: dns.wire.RecordType,
+    config: Config,
+) -> dns.wire.Message needs { Transport, std.sys.Clock, std.sys.Random } fails { Error } {
+    let now_ns: u64 = std.sys.Clock.now()
+    if cache.get(name, rtype, .IN, now_ns) is .Some(hit) {
+        return hit
+    }
+    let resp: dns.wire.Message = resolve_with_transport(name, rtype, config)?
+    cache.put(name, rtype, .IN, resp.clone(), std.sys.Clock.now())
+    resp
+}
+
+/// Resolves `(host, rtype)` over the configured upstreams in `config` (UDP/TCP/DoT).
+pub fn resolve(
+    host: str,
+    rtype: dns.wire.RecordType,
+    config: Config,
+) -> dns.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let name: dns.wire.Name = try {
+        dns.wire.Name.parse(host)?
+    } catch {
+        err => fail Error.Wire(err)
+    }
+    provide { SystemTransport(config) } {
+        resolve_with_transport(name, rtype, config)?
+    }
+}
+
+/// Resolves IPv4 (`A`) addresses for `host` through the active [[Transport]] layer.
+pub fn lookup_a_with_transport(host: str, config: Config) -> Vec<std.sys.Ipv4Addr> needs { Transport, std.sys.Random } fails { Error } {
+    let name: dns.wire.Name = try { dns.wire.Name.parse(host)? } catch { err => fail Error.Wire(err) }
+    let resp: dns.wire.Message = resolve_with_transport(name, .A, config)?
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for i in 0..resp.answers.len() {
+        if resp.answers[i].rdata is .A { addr } {
+            out.push(addr)
+        }
+    }
+    out
+}
+
+/// Resolves IPv4 (`A`) addresses for `host` using `config`'s upstreams.
+pub fn lookup_a(
+    host: str,
+    config: Config,
+) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { SystemTransport(config) } {
+        lookup_a_with_transport(host, config)?
+    }
+}
+
+/// Resolves IPv6 (`AAAA`) addresses for `host` through the active [[Transport]] layer.
+pub fn lookup_aaaa_with_transport(host: str, config: Config) -> Vec<std.sys.Ipv6Addr> needs { Transport, std.sys.Random } fails { Error } {
+    let name: dns.wire.Name = try { dns.wire.Name.parse(host)? } catch { err => fail Error.Wire(err) }
+    let resp: dns.wire.Message = resolve_with_transport(name, .AAAA, config)?
+    let out: Vec<std.sys.Ipv6Addr> = []
+    for i in 0..resp.answers.len() {
+        if resp.answers[i].rdata is .AAAA { addr } {
+            out.push(addr)
+        }
+    }
+    out
+}
+
+/// Resolves IPv6 (`AAAA`) addresses for `host` using `config`'s upstreams.
+pub fn lookup_aaaa(
+    host: str,
+    config: Config,
+) -> Vec<std.sys.Ipv6Addr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { SystemTransport(config) } {
+        lookup_aaaa_with_transport(host, config)?
+    }
+}
+
+/// Resolves UTF-8 `TXT` records for `host` through the active [[Transport]] layer.
+pub fn lookup_txt_with_transport(host: str, config: Config) -> Vec<str> needs { Transport, std.sys.Random } fails { Error } {
+    let name: dns.wire.Name = try { dns.wire.Name.parse(host)? } catch { err => fail Error.Wire(err) }
+    let resp: dns.wire.Message = resolve_with_transport(name, .TXT, config)?
+    let out: Vec<str> = []
+    for i in 0..resp.answers.len() {
+        if resp.answers[i].rdata is .TXT { strings } {
+            let joined: str = try {
+                dns.wire.txt_joined_utf8(strings)?
+            } catch {
+                err => fail Error.Wire(err)
+            }
+            out.push(move joined)
+        }
+    }
+    out
+}
+
+/// Resolves UTF-8 `TXT` records for `host` using `config`'s upstreams.
+pub fn lookup_txt(
+    host: str,
+    config: Config,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { SystemTransport(config) } {
+        lookup_txt_with_transport(host, config)?
+    }
+}
+
+/// Resolves `MX` `(preference, exchange)` records for `host` sorted ascending by preference.
+pub fn lookup_mx_with_transport(host: str, config: Config) -> Vec<(u16, dns.wire.Name)> needs { Transport, std.sys.Random } fails { Error } {
+    let name: dns.wire.Name = try { dns.wire.Name.parse(host)? } catch { err => fail Error.Wire(err) }
+    let resp: dns.wire.Message = resolve_with_transport(name, .MX, config)?
+    let out: Vec<(u16, dns.wire.Name)> = []
+    for i in 0..resp.answers.len() {
+        if resp.answers[i].rdata is .MX { preference, exchange } {
+            out.push((preference, exchange.clone()))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Resolves `MX` `(preference, exchange)` records for `host` using `config`'s upstreams.
+pub fn lookup_mx(
+    host: str,
+    config: Config,
+) -> Vec<(u16, dns.wire.Name)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { SystemTransport(config) } {
+        lookup_mx_with_transport(host, config)?
+    }
+}
+
+/// RFC 2782 SRV service discovery through the active [[Transport]] layer:
+/// queries `_<service>._<proto>.<domain>`, filters out root `"."` targets, sorts ascending
+/// by `priority`, and orders equal-priority records by weighted random selection via `std.sys.Random`.
+pub fn lookup_srv_with_transport(
+    service: str,
+    proto: str,
+    domain: str,
+    config: Config,
+) -> Vec<dns.wire.SrvTarget> needs { Transport, std.sys.Random } fails { Error } {
+    let dom: dns.wire.Name = try { dns.wire.Name.parse(domain)? } catch { err => fail Error.Wire(err) }
+    let qname: dns.wire.Name = try { dns.wire.srv_query_name(service, proto, dom)? } catch { err => fail Error.Wire(err) }
+    let resp: dns.wire.Message = resolve_with_transport(qname, .SRV, config)?
+    let targets: Vec<dns.wire.SrvTarget> = dns.wire.extract_srv_targets(resp)
+    if targets.len() <= 1 {
+        return targets
+    }
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Random.bytes(targets.len() * 8)?
+    } catch {
+        err => fail Error.Os(err)
+    }
+    let draws: Vec<u64> = Vec.with_capacity<u64>(targets.len())
+    for i in 0..targets.len() {
+        let base: u64 = i * 8
+        let word: u64 = if base + 8 <= raw_bytes.len() {
+            std.bytes.load_u64_be(raw_bytes.view_of(), base)
+        } else {
+            0
+        }
+        draws.push(word)
+    }
+    dns.wire.select_srv_order(targets.view_of(), draws.view_of())
+}
+
+/// RFC 2782 SRV service discovery using `config`'s upstreams (UDP/TCP/DoT).
+pub fn lookup_srv(
+    service: str,
+    proto: str,
+    domain: str,
+    config: Config,
+) -> Vec<dns.wire.SrvTarget> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { SystemTransport(config) } {
+        lookup_srv_with_transport(service, proto, domain, config)?
+    }
+}
+
+/// Resolves a batch of `(name, rtype)` queries concurrently using scoped `std.tasks.Tasks`,
+/// returning one `Result` per query in input order.
+pub fn resolve_many_with_transport(
+    queries: [(dns.wire.Name, dns.wire.RecordType)],
+    config: Config,
+) -> Vec<Result<dns.wire.Message, Error>> needs { Transport, std.sys.Random, std.tasks.Tasks } {
+    std.tasks.par_map(queries, { item =>
+        try resolve_with_transport(item.0, item.1, config)
+    })
+}

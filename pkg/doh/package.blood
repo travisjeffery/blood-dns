@@ -1,0 +1,14 @@
+/// `dns.doh`: pure-Blood, zero-unsafe RFC 8484 DNS-over-HTTPS (POST and GET)
+/// transport over `pkg/http`.
+Package {
+    name: "dns.doh"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "dns.wire", caps: [] }
+        Dep { name: "dns", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

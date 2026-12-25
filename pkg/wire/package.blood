@@ -1,0 +1,11 @@
+/// `dns.wire`: pure-Blood, zero-unsafe, zero-capability RFC 1035 and EDNS0 (RFC 6891)
+/// DNS wire codec, name compression, record types, SRV selection, resolv.conf parser,
+/// response validator, and TTL cache.
+Package {
+    name: "dns.wire"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

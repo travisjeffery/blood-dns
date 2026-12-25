@@ -1,0 +1,5 @@
+/// `dns.doh`: RFC 8484 DNS-over-HTTPS (POST and GET) transport over `pkg/http`.
+namespace dns.doh
+
+/// Library semantic version string.
+pub const VERSION: str = dns.VERSION

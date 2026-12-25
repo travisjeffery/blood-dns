@@ -1,0 +1,136 @@
+/// Runnable CLI examples for `blood-dns`:
+/// - `demo` (default): offline wire codec, EDNS0, and SRV selection walkthrough
+/// - `lookup <host> [type]`: live UDP/TCP DNS lookup using system `/etc/resolv.conf`
+/// - `dot <host> [ip] [sni]`: live DNS-over-TLS (RFC 7858) lookup
+/// - `doh <host> [endpoint]`: live DNS-over-HTTPS (RFC 8484) lookup
+/// - `srv <service> <proto> <domain>`: live RFC 2782 SRV service discovery
+namespace dns_examples
+
+@derive(Show)
+priv struct CliError {
+    msg: str
+}
+
+priv fn run_demo() needs { std.sys.Stdio } fails { dns.wire.Error, std.sys.IoError } {
+    // 1. Build and encode an EDNS0 query for example.com.
+    let name = dns.wire.Name.parse("example.com")?
+    let query = dns.wire.Message.query_edns(0x1a2b, name, .A, dns.wire.Edns0.default())
+    let wire = dns.wire.encode(query)?
+    let decoded = dns.wire.decode(wire)?
+    let payload: u16 = match decoded.edns0() {
+        .Some(e) => e.udp_payload_size
+        .None => 512
+    }
+    std.sys.Stdio.write_out("wire round-trip: ${decoded.questions[0].name.to_ascii()} (${wire.len()} bytes, EDNS0 UDP=$payload)\n")?
+
+    // 2. Demonstrate RFC 2782 SRV priority and weighted ordering.
+    let targets: Vec<dns.wire.SrvTarget> = [
+        dns.wire.SrvTarget { priority: 20, weight: 10, port: 443, target: dns.wire.Name.parse("backup.example.com")? }
+        dns.wire.SrvTarget { priority: 10, weight: 80, port: 443, target: dns.wire.Name.parse("primary-a.example.com")? }
+        dns.wire.SrvTarget { priority: 10, weight: 20, port: 443, target: dns.wire.Name.parse("primary-b.example.com")? }
+    ]
+    let ordered = dns.wire.select_srv_order(targets.view_of(), [15, 0, 0])
+    std.sys.Stdio.write_out("SRV order:\n")?
+    for i in 0..ordered.len() {
+        let t = ordered[i]
+        std.sys.Stdio.write_out("  prio=${t.priority} weight=${t.weight} ${t.target.to_ascii()}:${t.port}\n")?
+    }
+}
+
+priv fn format_record(rec: dns.wire.Record) -> str {
+    let owner = rec.name.to_ascii()
+    let mn = rec.rtype.mnemonic()
+    let val: str = match rec.rdata {
+        .A { addr } => addr.text()
+        .AAAA { addr } => addr.text()
+        .CNAME { target } => target.to_ascii()
+        .NS { nsdname } => nsdname.to_ascii()
+        .PTR { ptrdname } => ptrdname.to_ascii()
+        .MX { preference, exchange } => "$preference ${exchange.to_ascii()}"
+        .TXT { strings } => dns.wire.txt_joined_utf8(strings) ?? "<binary txt>"
+        .SOA { mname, rname, serial, .. } => "${mname.to_ascii()} ${rname.to_ascii()} serial=$serial"
+        .SRV { priority, weight, port, target } => "$priority $weight $port ${target.to_ascii()}"
+        .CAA { flags, tag, value } => {
+            let txt = std.text.from_utf8_lossy(value.view_of())
+            "$flags $tag \"$txt\""
+        }
+        .OPT { options } => "OPT(${options.len()} options)"
+        .Unknown { rtype, data } => "TYPE$rtype (${data.len()} bytes)"
+    }
+    "$owner ${rec.ttl} IN $mn $val"
+}
+
+priv fn print_response(resp: dns.wire.Message) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("rcode=${resp.effective_rcode()} answers=${resp.answers.len()}\n")?
+    for i in 0..resp.answers.len() {
+        std.sys.Stdio.write_out("  ${format_record(resp.answers[i])}\n")?
+    }
+}
+
+priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } fails { CliError } {
+    let cmd: str = if args.len() > 0 { args[0] } else { "demo" }
+    if cmd == "demo" {
+        try { run_demo()? } catch {
+            std.sys.IoError { kind, path } => fail CliError { msg: "io error: $kind ($path)" }
+            e => fail CliError { msg: "wire error: $e" }
+        }
+    } else if cmd == "lookup" {
+        if args.len() < 2 { fail CliError { msg: "usage: lookup <host> [type]" } }
+        let host = args[1]
+        let rtype: dns.wire.RecordType = if args.len() >= 3 {
+            dns.wire.RecordType.parse(args[2]) ?? .A
+        } else {
+            .A
+        }
+        let cfg = dns.Config.from_system()
+        let resp = try { dns.resolve(host, rtype, cfg)? } catch { e => fail CliError { msg: "dns error: $e" } }
+        try { print_response(resp)? } catch { e => fail CliError { msg: "io error: $e" } }
+    } else if cmd == "dot" {
+        if args.len() < 2 { fail CliError { msg: "usage: dot <host> [ip] [sni]" } }
+        let host = args[1]
+        let ip_s = if args.len() >= 3 { args[2] } else { "1.1.1.1" }
+        let sni = if args.len() >= 4 { args[3] } else { "cloudflare-dns.com" }
+        let ip = try { std.sys.IpAddr.parse(ip_s)? } catch { e => fail CliError { msg: "bad ip: $e" } }
+        let cfg = dns.Config.with_dot(std.sys.SocketAddr.from_ip(ip, dns.wire.DEFAULT_DOT_PORT), sni)
+        let resp = try { dns.resolve(host, .A, cfg)? } catch { e => fail CliError { msg: "dot error: $e" } }
+        try { print_response(resp)? } catch { e => fail CliError { msg: "io error: $e" } }
+    } else if cmd == "doh" {
+        if args.len() < 2 { fail CliError { msg: "usage: doh <host> [endpoint]" } }
+        let host = args[1]
+        let endpoint = if args.len() >= 3 { args[2] } else { "https://cloudflare-dns.com/dns-query" }
+        let doh_cfg = dns.doh.Config.post(endpoint)
+        let name = try { dns.wire.Name.parse(host)? } catch { e => fail CliError { msg: "bad name: $e" } }
+        let resp = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), dns.doh.DohTransport(doh_cfg) } {
+            try { dns.resolve_with_transport(name, .A, dns.Config.default())? } catch { e => fail CliError { msg: "doh error: $e" } }
+        }
+        try { print_response(resp)? } catch { e => fail CliError { msg: "io error: $e" } }
+    } else if cmd == "srv" {
+        if args.len() < 4 { fail CliError { msg: "usage: srv <service> <proto> <domain>" } }
+        let cfg = dns.Config.from_system()
+        let targets = try { dns.lookup_srv(args[1], args[2], args[3], cfg)? } catch { e => fail CliError { msg: "srv error: $e" } }
+        for i in 0..targets.len() {
+            let t = targets[i]
+            try {
+                std.sys.Stdio.write_out("  prio=${t.priority} weight=${t.weight} ${t.target.to_ascii()}:${t.port}\n")?
+            } catch {
+                e => fail CliError { msg: "io error: $e" }
+            }
+        }
+    } else {
+        fail CliError { msg: "unknown subcommand '$cmd' (expected demo|lookup|dot|doh|srv)" }
+    }
+}
+
+/// CLI entrypoint for `dns_examples`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    try {
+        run_cli(args.view_of())?
+        0
+    } catch {
+        CliError { msg } => {
+            std.sys.Stdio.eprintln("dns_examples: $msg")
+            1
+        }
+    }
+}

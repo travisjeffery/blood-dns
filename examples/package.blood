@@ -1,0 +1,15 @@
+/// `dns_examples`: runnable CLI examples exercising `dns.wire`, `dns`, and `dns.doh`.
+Package {
+    name: "dns_examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "dns_examples.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "dns.wire", caps: [] }
+        Dep { name: "dns", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "dns.doh", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

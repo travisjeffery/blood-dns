@@ -1,0 +1,16 @@
+/// `dns`: pure-Blood, zero-unsafe async DNS resolver with UDP, TCP fallback,
+/// DoT (RFC 7858 via `pkg/tls` and `pkg/tls/io`), SRV service discovery (RFC 2782),
+/// CNAME chain following, `/etc/resolv.conf` discovery, and TTL caching.
+Package {
+    name: "dns"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "dns.wire", caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

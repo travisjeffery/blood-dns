@@ -1,0 +1,127 @@
+/// Unit and edge-case tests for DNS domain names, case-insensitivity, and RFC 1035 compression.
+namespace dns.wire
+
+test "name parses root, fqdn, relative, and preserves label casing" {
+    let root1 = Name.parse(".")?
+    let root2 = Name.parse("")?
+    assert root1.is_root() && root2.is_root()
+    assert root1 == Name.root()
+    assert root1.wire_len() == 1
+    assert root1.to_ascii() == "."
+    assert root1.to_fqdn() == "."
+
+    let n1 = Name.parse("Example.COM")?
+    let n2 = Name.parse("example.com.")?
+    assert n1.label_count() == 2
+    assert n1.to_ascii() == "Example.COM"
+    assert n1.to_fqdn() == "Example.COM."
+    assert n1.wire_len() == 13
+    assert n1 != n2
+    assert Name.eq_ignore_case(n1, n2)
+    assert n1.to_lowercase() == n2
+    assert n1.canonical_key() == n2.canonical_key()
+}
+
+test "name rejects empty labels, >63-byte labels, and >255-byte names" {
+    assert (try Name.parse("a..b")) is .Err(Error.EmptyLabel { .. })
+    assert (try Name.parse(".example.com")) is .Err(Error.EmptyLabel { .. })
+
+    // 63-byte label succeeds; 64-byte label fails LabelTooLong.
+    let ok63_b = std.bytes.Bytes.with_capacity(63)
+    for _ in 0..63 { ok63_b.push_byte('a') }
+    let ok63_s: str = ok63_b.to_str()?
+    let n63 = Name.parse(ok63_s)?
+    assert n63.wire_len() == 65
+
+    let bad64_b = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 { bad64_b.push_byte('a') }
+    let bad64_s: str = bad64_b.to_str()?
+    assert (try Name.parse(bad64_s)) is .Err(Error.LabelTooLong { len: 64, .. })
+
+    // Build exact 255-byte wire name: 3x63 + 1x61 => 1 + 64 + 64 + 64 + 62 = 255 bytes.
+    let lbl63: Vec<u8> = Vec.filled<u8>(63, 'a')
+    let lbl61: Vec<u8> = Vec.filled<u8>(61, 'b')
+    let exact255 = Name.from_labels([lbl63.clone(), lbl63.clone(), lbl63.clone(), lbl61])?
+    assert exact255.wire_len() == 255
+
+    // 256-byte wire name must fail NameTooLong.
+    let lbl62: Vec<u8> = Vec.filled<u8>(62, 'b')
+    assert (try Name.from_labels([lbl63.clone(), lbl63.clone(), lbl63, lbl62])) is .Err(Error.NameTooLong { len: 256 })
+}
+
+test "name compression encodes shared suffixes and decodes multi-hop pointers" {
+    let n1 = Name.parse("www.example.com")?
+    let n2 = Name.parse("mail.example.com")?
+    let n3 = Name.parse("sub.mail.example.com")?
+
+    let out = std.bytes.Bytes.new()
+    let table: Map<Vec<u8>, u16> = Map.new()
+    n1.encode_compressed(mut out, mut table)?
+    let off2: u64 = out.len()
+    n2.encode_compressed(mut out, mut table)?
+    let off3: u64 = out.len()
+    n3.encode_compressed(mut out, mut table)?
+
+    // n1: 3 www 7 example 3 com 0 = 17 bytes
+    // n2: 4 mail <ptr to example.com at 4> = 7 bytes
+    // n3: 3 sub <ptr to mail.example.com at 17> = 6 bytes
+    assert off2 == 17
+    assert off3 == 24
+    assert out.len() == 30
+
+    let buf: [u8] = out.view_of()
+    let (d1, p1) = Name.decode(buf, 0)?
+    let (d2, p2) = Name.decode(buf, p1)?
+    let (d3, p3) = Name.decode(buf, p2)?
+    assert d1 == n1 && p1 == 17
+    assert d2 == n2 && p2 == 24
+    assert d3 == n3 && p3 == 30
+}
+
+test "name decoder rejects self pointer, mutual loop, forward pointer, oob pointer, and reserved tags" {
+    // Self-pointer at offset 0 -> 0xC0 0x00
+    let self_ptr: [u8; 2] = [0xC0, 0x00]
+    assert (try Name.decode(self_ptr, 0)) is .Err(Error.PointerLoop { .. })
+
+    // Forward pointer at offset 0 pointing to offset 2 (`\x01a\x00`).
+    let fwd_ptr: [u8; 5] = [0xC0, 0x02, 0x01, 'a', 0x00]
+    assert (try Name.decode(fwd_ptr, 0)) is .Err(Error.ForwardPointer { .. })
+
+    // Pointer loop via label then backward pointer back to label that jumps again:
+    // offset 0: label "a" (2 bytes), then pointer to offset 0 (0xC0 0x00).
+    let loop_pkt: [u8; 4] = [0x01, 'a', 0xC0, 0x00]
+    assert (try Name.decode(loop_pkt, 0)) is .Err(Error.PointerLoop { .. })
+
+    // Out-of-bounds pointer targeting offset 99 in 2-byte packet.
+    let oob_ptr: [u8; 2] = [0xC0, 99]
+    assert (try Name.decode(oob_ptr, 0)) is .Err(Error.PointerOutOfBounds { .. })
+
+    // Reserved label tags 0x40 and 0x80.
+    let tag40: [u8; 2] = [0x41, 0x00]
+    let tag80: [u8; 2] = [0x81, 0x00]
+    assert (try Name.decode(tag40, 0)) is .Err(Error.InvalidLabelTag { tag: 0x40, .. })
+    assert (try Name.decode(tag80, 0)) is .Err(Error.InvalidLabelTag { tag: 0x80, .. })
+
+    // Truncated 1-byte pointer.
+    let trunc_ptr: [u8; 1] = [0xC0]
+    assert (try Name.decode(trunc_ptr, 0)) is .Err(Error.Truncated { .. })
+}
+
+test "name decoder rejects compression expansion exceeding 255 bytes" {
+    // 5 chained 60-byte labels pointing backwards -> 5 * 61 + 1 = 306 bytes > 255.
+    let pkt = std.bytes.Bytes.new()
+    // Offset 0: 60 'a' + 0x00 (len 62)
+    pkt.push_byte(60)
+    for _ in 0..60 { pkt.push_byte('a') }
+    pkt.push_byte(0)
+    // Add 4 more 60-byte labels each pointing to the previous one.
+    let prev_off: u16 = 0
+    for _ in 0..4 {
+        let cur_off: u16 = pkt.len().to_u16()
+        pkt.push_byte(60)
+        for _ in 0..60 { pkt.push_byte('b') }
+        pkt.push_u16_be(0xC000 | prev_off)
+        prev_off = cur_off
+    }
+    assert (try Name.decode(pkt.view_of(), prev_off.to_u64())) is .Err(Error.NameTooLong { .. })
+}

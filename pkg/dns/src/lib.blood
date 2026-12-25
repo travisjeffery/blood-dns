@@ -1,0 +1,7 @@
+/// `dns`: pure-Blood async DNS resolver with UDP, TCP fallback, DoT (RFC 7858),
+/// SRV service discovery (RFC 2782), CNAME chain following, `/etc/resolv.conf` discovery,
+/// and TTL caching.
+namespace dns
+
+/// Library semantic version string.
+pub const VERSION: str = dns.wire.VERSION

@@ -1,0 +1,222 @@
+/// Unit, wire-capture byte-exact, EDNS0, and malformed-packet tests for `dns.wire`.
+namespace dns.wire
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+test "known wire capture: standard A query for example.com decodes and re-encodes byte-exact" {
+    // ID=0x1a2b, Flags=0x0100 (RD=1), QD=1, AN=0, NS=0, AR=0, QNAME=example.com, QTYPE=A(1), QCLASS=IN(1)
+    let wire: Vec<u8> = from_hex("1a2b01000001000000000000076578616d706c6503636f6d0000010001")
+    let msg: Message = decode(wire)?
+    assert msg.header.id == 0x1a2b
+    assert !msg.header.flags.qr && msg.header.flags.rd && !msg.header.flags.tc
+    assert msg.header.flags.opcode == .Query && msg.header.flags.rcode == .NoError
+    assert msg.questions.len() == 1
+    assert msg.questions[0].name.to_ascii() == "example.com"
+    assert msg.questions[0].rtype == .A && msg.questions[0].rclass == .IN
+
+    let reencoded: Vec<u8> = encode(msg)?
+    assert reencoded == wire
+}
+
+test "known wire capture: compressed A response for example.com decodes and re-encodes byte-exact" {
+    // ID=0x1a2b, Flags=0x8180 (QR=1, RD=1, RA=1), QD=1, AN=1
+    // Question: example.com IN A
+    // Answer: ptr 0xC00C, TYPE=A, CLASS=IN, TTL=3600 (0x00000e10), RDLEN=4, 93.184.216.34 (5db8d822)
+    let wire: Vec<u8> = from_hex(
+        "1a2b81800001000100000000076578616d706c6503636f6d0000010001c00c0001000100000e1000045db8d822"
+    )
+    let msg: Message = decode(wire)?
+    assert msg.header.flags.qr && msg.header.flags.rd && msg.header.flags.ra
+    assert msg.answers.len() == 1
+    assert msg.answers[0].name.to_ascii() == "example.com"
+    assert msg.answers[0].ttl == 3600
+    assert msg.answers[0].rdata is .A { addr } && addr.text() == "93.184.216.34"
+
+    let reencoded: Vec<u8> = encode(msg)?
+    assert reencoded == wire
+}
+
+test "known wire capture: CNAME + A response with pointer compression decodes and re-encodes byte-exact" {
+    // ID=0xabcd, Flags=0x8180, QD=1, AN=2
+    // Q: www.example.com IN A (offset 12: 03www 07example 03com 00)
+    // AN1: ptr 0xC00C, CNAME, IN, TTL=300, target=example.com (ptr 0xC010)
+    // AN2: ptr 0xC010, A, IN, TTL=300, 93.184.216.34
+    let wire: Vec<u8> = from_hex(
+        "abcd8180000100020000000003777777076578616d706c6503636f6d0000010001"
+    )
+    wire.push_bytes(from_hex("c00c000500010000012c0002c010").view_of())
+    wire.push_bytes(from_hex("c010000100010000012c00045db8d822").view_of())
+
+    let msg: Message = decode(wire)?
+    assert msg.answers.len() == 2
+    assert msg.answers[0].name.to_ascii() == "www.example.com"
+    assert msg.answers[0].rdata is .CNAME { target } && target.to_ascii() == "example.com"
+    assert msg.answers[1].name.to_ascii() == "example.com"
+    assert msg.answers[1].rdata is .A { addr } && addr.text() == "93.184.216.34"
+
+    let reencoded: Vec<u8> = encode(msg)?
+    assert reencoded == wire
+}
+
+test "all RFC record types round-trip cleanly" {
+    let example = Name.parse("example.com")?
+    let mail = Name.parse("mail.example.com")?
+    let ns1 = Name.parse("ns1.example.com")?
+    let admin = Name.parse("hostmaster.example.com")?
+    let srv_name = Name.parse("_https._tcp.example.com")?
+    let srv_target = Name.parse("edge1.example.com")?
+    let v4 = std.sys.Ipv4Addr.parse("192.0.2.1")?
+    let v6 = std.sys.Ipv6Addr.parse("2001:db8::1")?
+
+    let msg = Message {
+        header: Header {
+            id: 0x4242
+            flags: Flags { qr: true, opcode: .Query, aa: true, tc: false, rd: true, ra: true, ad: true, cd: false, rcode: .NoError }
+            qdcount: 1
+            ancount: 10
+            nscount: 1
+            arcount: 1
+        }
+        questions: [Question { name: example.clone(), rtype: .ANY, rclass: .IN }]
+        answers: [
+            Record { name: example.clone(), rtype: .A, rclass: .IN, ttl: 60, rdata: .A { addr: v4 } }
+            Record { name: example.clone(), rtype: .AAAA, rclass: .IN, ttl: 120, rdata: .AAAA { addr: v6 } }
+            Record { name: Name.parse("alias.example.com")?, rtype: .CNAME, rclass: .IN, ttl: 300, rdata: .CNAME { target: example.clone() } }
+            Record { name: example.clone(), rtype: .NS, rclass: .IN, ttl: 86400, rdata: .NS { nsdname: ns1.clone() } }
+            Record { name: Name.parse("1.2.0.192.in-addr.arpa")?, rtype: .PTR, rclass: .IN, ttl: 600, rdata: .PTR { ptrdname: example.clone() } }
+            Record { name: example.clone(), rtype: .MX, rclass: .IN, ttl: 900, rdata: .MX { preference: 10, exchange: mail.clone() } }
+            Record { name: example.clone(), rtype: .TXT, rclass: .IN, ttl: 300, rdata: .TXT { strings: [std.bytes.of_str("v=spf1 "), std.bytes.of_str("-all")] } }
+            Record {
+                name: example.clone()
+                rtype: .SOA
+                rclass: .IN
+                ttl: 3600
+                rdata: .SOA { mname: ns1.clone(), rname: admin, serial: 2026122501, refresh: 7200, retry: 900, expire: 1209600, minimum: 300 }
+            }
+            Record { name: srv_name, rtype: .SRV, rclass: .IN, ttl: 60, rdata: .SRV { priority: 10, weight: 50, port: 443, target: srv_target } }
+            Record { name: example.clone(), rtype: .CAA, rclass: .IN, ttl: 3600, rdata: .CAA { flags: 0, tag: "issue", value: std.bytes.of_str("letsencrypt.org") } }
+        ]
+        authorities: [
+            Record { name: example.clone(), rtype: .Unknown(65), rclass: .IN, ttl: 60, rdata: .Unknown { rtype: 65, data: [0x00, 0x01, 0x00] } }
+        ]
+        additionals: [
+            Edns0 {
+                udp_payload_size: 4096
+                extended_rcode: 0
+                version: 0
+                dnssec_ok: true
+                options: [EdnsOption { code: 3, data: [0xDE, 0xAD, 0xBE, 0xEF] }]
+            }.to_record()
+        ]
+    }
+
+    let compressed: Vec<u8> = encode(msg)?
+    let uncompressed: Vec<u8> = encode_with(msg, EncodeOptions { compress: false })?
+    assert compressed.len() < uncompressed.len()
+
+    let dec_c: Message = decode(compressed)?
+    let dec_u: Message = decode(uncompressed)?
+    assert dec_c == msg
+    assert dec_u == msg
+
+    // Verify TXT joining helper.
+    if dec_c.answers[6].rdata is .TXT { strings } {
+        assert txt_joined_utf8(strings)? == "v=spf1 -all"
+    } else {
+        assert false
+    }
+
+    // Verify EDNS0 extraction.
+    let .Some(edns) = dec_c.edns0() else { assert false; return }
+    assert edns.udp_payload_size == 4096 && edns.dnssec_ok && edns.options.len() == 1
+    assert edns.options[0].code == 3
+}
+
+test "EDNS0 extended RCODE combines header low 4 bits with OPT upper 8 bits" {
+    let q = Message.query_edns(
+        77
+        Name.parse("example.com")?
+        .A
+        Edns0 { udp_payload_size: 1232, extended_rcode: 1, version: 0, dnssec_ok: true }
+    )
+    let wire = encode(q)?
+    let dec = decode(wire)?
+    // extended_rcode=1 (1 << 4 = 16) + header rcode=0 => RCode.BadVers (16)
+    assert dec.effective_rcode() == .BadVers
+    let .Some(edns) = dec.edns0() else { assert false; return }
+    assert edns.udp_payload_size == 1232 && edns.dnssec_ok && edns.extended_rcode == 1
+}
+
+test "SRV target is encoded uncompressed per RFC 2782" {
+    let qname = Name.parse("_http._tcp.example.com")?
+    let target = Name.parse("api.example.com")?
+    let msg = Message {
+        header: Header { id: 1, flags: Flags { qr: true }, qdcount: 1, ancount: 1 }
+        questions: [Question { name: qname.clone(), rtype: .SRV, rclass: .IN }]
+        answers: [Record { name: qname, rtype: .SRV, rclass: .IN, ttl: 60, rdata: .SRV { priority: 5, weight: 10, port: 8080, target } }]
+    }
+    let wire: Vec<u8> = encode(msg)?
+    // Wire must end with literal uncompressed `3 api 7 example 3 com 0` (17 bytes), not a 0xC0 pointer.
+    let tail: [u8] = wire.view_of()[wire.len() - 17..wire.len()]
+    assert tail[0] == 3 && tail[1] == 'a' && tail[4] == 7 && tail[12] == 3 && tail[16] == 0
+    assert decode(wire)? == msg
+}
+
+test "malformed packets return typed errors without trapping" {
+    // 1. Truncated header (< 12 bytes).
+    let short_hdr: [u8; 6] = [0; 6]
+    assert (try decode(short_hdr)) is .Err(Error.Truncated { .. })
+
+    // 2. Huge qdcount on 12-byte packet -> Truncated (no OOM).
+    let huge_cnt: Vec<u8> = from_hex("00010100ffff000000000000")
+    assert (try decode(huge_cnt)) is .Err(Error.Truncated { .. })
+
+    // 3. A record with wrong RDLENGTH (3 bytes instead of 4).
+    let bad_a: Vec<u8> = from_hex("00018180000000010000000000000100010000003c0003010203")
+    assert (try decode(bad_a)) is .Err(Error.InvalidRData { rtype: .A, .. })
+
+    // 4. AAAA record with wrong RDLENGTH (4 bytes instead of 16).
+    let bad_aaaa: Vec<u8> = from_hex("00018180000000010000000000001c00010000003c000401020304")
+    assert (try decode(bad_aaaa)) is .Err(Error.InvalidRData { rtype: .AAAA, .. })
+
+    // 5. Trailing garbage after a valid query.
+    let trailing: Vec<u8> = from_hex("1a2b01000001000000000000076578616d706c6503636f6d0000010001ff")
+    assert (try decode(trailing)) is .Err(Error.TrailingBytes { remaining: 1, .. })
+
+    // 6. CAA with 0-length tag.
+    let bad_caa: Vec<u8> = from_hex("00018180000000010000000000010100010000003c00020000")
+    assert (try decode(bad_caa)) is .Err(Error.InvalidRData { rtype: .CAA, .. })
+
+    // 7. Truncated TXT segment inside RDATA.
+    let bad_txt: Vec<u8> = from_hex("00018180000000010000000000001000010000003c00020561")
+    assert (try decode(bad_txt)) is .Err(Error.InvalidRData { rtype: .TXT, .. })
+
+    // 8. Truncated OPT option header inside RDATA.
+    let bad_opt: Vec<u8> = from_hex("00010100000000000000000100002904d00000000000020001")
+    assert (try decode(bad_opt)) is .Err(Error.InvalidRData { rtype: .OPT, .. })
+}
+
+test "TCP 2-byte length framing round-trips and rejects truncated or empty frames" {
+    let q = Message.query(0x1234, Name.parse("example.com")?, .A)
+    let wire = encode(q)?
+    let framed = encode_tcp_frame(wire)?
+    assert framed.len() == wire.len() + 2
+    let (decoded_wire, consumed) = decode_tcp_frame(framed)?
+    assert consumed == framed.len() && decoded_wire == wire
+
+    assert (try encode_tcp_frame([])) is .Err(Error.Truncated { .. })
+    let short_frame: [u8; 4] = [0x00, 0x10, 0xAA, 0xBB]
+    assert (try decode_tcp_frame(short_frame)) is .Err(Error.Truncated { .. })
+}
+
+test "RecordType mnemonic and parse round-trip" {
+    let types: [RecordType; 12] = [.A, .NS, .CNAME, .SOA, .PTR, .MX, .TXT, .AAAA, .SRV, .OPT, .ANY, .CAA]
+    for rt in types {
+        assert RecordType.parse(rt.mnemonic()) == .Some(rt)
+    }
+    assert RecordType.parse("aaaa") == .Some(.AAAA)
+    assert RecordType.parse("TYPE65") == .Some(.Unknown(65))
+    assert RecordType.parse("NOPE") == .None
+}

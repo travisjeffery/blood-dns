@@ -1,0 +1,294 @@
+/// End-to-end loopback transport tests for UDP (retry, spoofed-ID ignore, timeout,
+/// TC-bit TCP fallback), TCP (chunked framing, EOF), and DoT (RFC 7858 TLS 1.3).
+namespace dns
+
+/// Test Ed25519 leaf cert (SAN: example.test), root CA cert, and Ed25519 private key.
+priv const DOT_TEST_LEAF_HEX: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const DOT_TEST_ROOT_HEX: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const DOT_TEST_KEY_HEX: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn hex_bytes(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn make_a_reply(query: dns.wire.Message, ip_str: str, tc: bool) -> dns.wire.Message fails { std.Malformed } {
+    let addr = std.sys.Ipv4Addr.parse(ip_str)?
+    let q = query.questions[0]
+    dns.wire.Message {
+        header: dns.wire.Header {
+            id: query.header.id
+            flags: dns.wire.Flags { qr: true, opcode: .Query, aa: true, tc, rd: true, ra: true, rcode: .NoError }
+            qdcount: 1
+            ancount: if tc { 0 } else { 1 }
+        }
+        questions: [q.clone()]
+        answers: if tc {
+            []
+        } else {
+            [dns.wire.Record { name: q.name.clone(), rtype: .A, rclass: .IN, ttl: 120, rdata: .A { addr } }]
+        }
+    }
+}
+
+priv fn make_dot_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key: Vec<u8> = hex_bytes(DOT_TEST_KEY_HEX)
+    let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [hex_bytes(DOT_TEST_LEAF_HEX)], key, names: ["example.test"] }]
+        fallback: .Some(0)
+        alpn: ["dot"]
+    })?
+}
+
+priv fn make_dot_roots() -> tls.TrustStore fails { tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    let root_der: Vec<u8> = hex_bytes(DOT_TEST_ROOT_HEX)
+    roots.insert_der(root_der.view_of())?
+    roots
+}
+
+/// Server-side helper: accepts one non-blocking TCP connection, runs TLS 1.3 handshake,
+/// reads one length-prefixed DNS query, replies with `ip_str`, and closes cleanly.
+priv fn serve_one_dot(listener: std.os.Fd, ip_str: str) needs { std.sys.Net, std.sys.Clock } {
+    let srv_res = try make_dot_server()
+    let .Ok(srv) = move srv_res else { return }
+    defer srv.close()
+    let accepted_res = try std.sys.Net.accept_nonblocking(listener)
+    let .Ok(conn) = move accepted_res else { return }
+
+    let seed: [u8; 32] = [7; 32]
+    let hs_init = tls.io.Handshake.server_manual(srv, move conn, seed)
+    let stream_opt: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs_init, tries: u64 = 1000) {
+        if tries == 0 {
+            cur.close()
+            break .None
+        }
+        match try cur.advance() {
+            .Ok(.Open { stream }) => break .Some(move stream)
+            .Ok(.Waiting { hs: next }) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, tries - 1)
+            }
+            .Err(_) => break .None
+        }
+    }
+    let .Some(s0) = move stream_opt else { return }
+
+    // Read one 2-byte framed DNS query.
+    let rx = std.bytes.Bytes.new()
+    let s1: tls.io.Stream = loop (cur: tls.io.Stream = s0, tries: u64 = 1000) {
+        if rx.len() >= 2 {
+            let hdr: [u8] = rx.view_of()
+            let need: u64 = 2 + ((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64()
+            if rx.len() >= need { break cur }
+        }
+        if tries == 0 { break cur }
+        let (next, flow) = cur.read(mut rx)
+        match flow {
+            .Moved { .. } => continue(next, tries - 1)
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, tries - 1)
+            }
+            .Ended | .Failed { .. } => break next
+        }
+    }
+
+    let reply_frame_opt: Option<Vec<u8>> = match try dns.wire.decode_tcp_frame(rx.view_of()) {
+        .Ok((qwire, _)) => match try dns.wire.decode(qwire) {
+            .Ok(qmsg) => match try make_a_reply(qmsg, ip_str, false) {
+                .Ok(rmsg) => match try dns.wire.encode(rmsg) {
+                    .Ok(rwire) => (try dns.wire.encode_tcp_frame(rwire)).ok()
+                    .Err(_) => .None
+                }
+                .Err(_) => .None
+            }
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+
+    if reply_frame_opt is .Some(frame) {
+        let s2: tls.io.Stream = loop (cur: tls.io.Stream = s1, tries: u64 = 1000) {
+            let (next, flow) = cur.write(frame.view_of())
+            match flow {
+                .Moved { .. } => break next
+                .Blocked if tries > 0 => {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue(next, tries - 1)
+                }
+                _ => break next
+            }
+        }
+        for _ in 0..1000 {
+            if !s2.wants_write() { break }
+            if s2.flush() is .Done | .Failed { .. } { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let _ = s2.shutdown_write().close()
+    } else {
+        s1.close()
+    }
+}
+
+test "UDP loopback exchange ignores spoofed ID, retries on drop, and returns valid answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let srv_fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close(move srv_fd) ?? ()
+        std.sys.Net.bind(srv_fd, std.sys.SocketAddr.localhost(0))?
+        let port = std.sys.Net.local_port(srv_fd)?
+        let srv_addr = std.sys.SocketAddr.localhost(port)
+
+        let q = dns.wire.Message.query_edns(0x4321, dns.wire.Name.parse("example.com")?, .A, dns.wire.Edns0.default())
+
+        let got_res: Result<dns.wire.Message, Error> = try {
+            scope {
+                let server_task = fork {
+                    let buf = std.bytes.Bytes.new()
+                    // Attempt 1: intentionally drop first datagram to trigger client retry.
+                    let _ = try std.sys.Net.recv_from(srv_fd, mut buf, 4096)
+                    buf.clear()
+                    // Attempt 2: send a wrong-ID spoofed packet first, then the valid reply!
+                    if (try std.sys.Net.recv_from(srv_fd, mut buf, 4096)).ok() is .Some(info) {
+                        if (try dns.wire.decode(buf.view_of())).ok() is .Some(qmsg) {
+                            if (try make_a_reply(qmsg, "198.51.100.7", false)).ok() is .Some(valid) {
+                                let spoof = dns.wire.Message {
+                                    header: dns.wire.Header { id: qmsg.header.id ^ 0xFFFF, ..valid.header }
+                                    ..valid.clone()
+                                }
+                                if (try dns.wire.encode(spoof)).ok() is .Some(sw) {
+                                    let _ = try std.sys.Net.send_to(srv_fd, info.addr, sw)
+                                }
+                                if (try dns.wire.encode(valid)).ok() is .Some(vw) {
+                                    let _ = try std.sys.Net.send_to(srv_fd, info.addr, vw)
+                                }
+                            }
+                        }
+                    }
+                }
+                let res = try exchange_udp(srv_addr, q, 150, 2, true)
+                std.tasks.Task.join_ok(move server_task)
+                res?
+            }
+        }
+        let resp = got_res?
+        assert resp.answers.len() == 1
+        assert resp.answers[0].rdata is .A { addr } && addr.text() == "198.51.100.7"
+    }
+}
+
+test "UDP truncated response (TC=1) automatically falls back to TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Bind TCP listener on an ephemeral port, then bind UDP on the same port.
+        let tcp_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close(move tcp_listener) ?? ()
+        let port = std.sys.Net.local_port(tcp_listener)?
+        let srv_addr = std.sys.SocketAddr.localhost(port)
+
+        let udp_fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close(move udp_fd) ?? ()
+        std.sys.Net.bind(udp_fd, srv_addr)?
+
+        let q = dns.wire.Message.query(0x7788, dns.wire.Name.parse("big.example.com")?, .A)
+
+        let got_res: Result<dns.wire.Message, Error> = try {
+            scope {
+                let udp_task = fork {
+                    let buf = std.bytes.Bytes.new()
+                    if (try std.sys.Net.recv_from(udp_fd, mut buf, 4096)).ok() is .Some(info) {
+                        if (try dns.wire.decode(buf.view_of())).ok() is .Some(qmsg) {
+                            if (try make_a_reply(qmsg, "203.0.113.5", true)).ok() is .Some(tc_reply) {
+                                if (try dns.wire.encode(tc_reply)).ok() is .Some(w) {
+                                    let _ = try std.sys.Net.send_to(udp_fd, info.addr, w)
+                                }
+                            }
+                        }
+                    }
+                }
+                let tcp_task = fork {
+                    if (try std.sys.Net.accept(tcp_listener)).ok() is .Some(conn) {
+                        defer std.sys.Net.close(move conn) ?? ()
+                        let rx = std.bytes.Bytes.new()
+                        for _ in 0..32 {
+                            let got = (try std.sys.Net.recv_upto(conn, mut rx, 4096)).ok() ?? 0
+                            if got == 0 { break }
+                            if rx.len() >= 2 {
+                                let hdr: [u8] = rx.view_of()
+                                let need: u64 = 2 + ((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64()
+                                if rx.len() >= need { break }
+                            }
+                        }
+                        if (try dns.wire.decode_tcp_frame(rx.view_of())).ok() is .Some((qwire, _)) {
+                            if (try dns.wire.decode(qwire)).ok() is .Some(qmsg) {
+                                if (try make_a_reply(qmsg, "203.0.113.42", false)).ok() is .Some(full) {
+                                    if (try dns.wire.encode(full)).ok() is .Some(rw) {
+                                        if (try dns.wire.encode_tcp_frame(rw)).ok() is .Some(frame) {
+                                            // Send length prefix first, then body separately to exercise partial reads.
+                                            let _ = try std.sys.Net.send(conn, frame.view_of()[0..2])
+                                            let _ = try std.sys.Net.send(conn, frame.view_of()[2..frame.len()])
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let res = try exchange_udp(srv_addr, q, 2_000, 0, true)
+                std.tasks.Task.join_ok(move udp_task)
+                std.tasks.Task.join_ok(move tcp_task)
+                res?
+            }
+        }
+        let resp = got_res?
+        assert !resp.header.flags.tc
+        assert resp.answers.len() == 1
+        assert resp.answers[0].rdata is .A { addr } && addr.text() == "203.0.113.42"
+    }
+}
+
+test "UDP exchange times out cleanly when server does not answer" {
+    provide { std.sys.Host } {
+        let silent_fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close(move silent_fd) ?? ()
+        std.sys.Net.bind(silent_fd, std.sys.SocketAddr.localhost(0))?
+        let port = std.sys.Net.local_port(silent_fd)?
+        let q = dns.wire.Message.query(0x9999, dns.wire.Name.parse("timeout.example.com")?, .A)
+        assert (try exchange_udp(std.sys.SocketAddr.localhost(port), q, 30, 0, false)) is .Err(Error.Timeout)
+    }
+}
+
+test "DoT (RFC 7858 TLS 1.3) loopback exchange succeeds and verifies SNI" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let srv_addr = std.sys.SocketAddr.localhost(port)
+        let roots = make_dot_roots()?
+        let q = dns.wire.Message.query(0x1337, dns.wire.Name.parse("dot.example.test")?, .A)
+
+        // 1. Valid SNI "example.test" succeeds over TLS 1.3 with ALPN "dot".
+        let got_res: Result<dns.wire.Message, Error> = try {
+            scope {
+                let srv_task = fork { serve_one_dot(listener, "192.0.2.99") }
+                let res = try exchange_dot(srv_addr, "example.test", .Some(roots.clone()), q, 5_000)
+                std.tasks.Task.join_ok(move srv_task)
+                res?
+            }
+        }
+        let resp = got_res?
+        assert resp.answers.len() == 1
+        assert resp.answers[0].rdata is .A { addr } && addr.text() == "192.0.2.99"
+
+        // 2. Mismatched SNI "wrong.test" is rejected with Error.Tls.
+        let mismatch_rejected: bool = false
+        scope {
+            let srv_task = fork { serve_one_dot(listener, "192.0.2.99") }
+            let res = try exchange_dot(srv_addr, "wrong.test", .Some(roots), q, 5_000)
+            mismatch_rejected = res is .Err(Error.Tls(_))
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        assert mismatch_rejected
+
+        // 3. Invalid server name fails Error.BadServerName without dialing.
+        assert (try exchange_dot(srv_addr, "", .None, q, 1_000)) is .Err(Error.BadServerName { .. })
+    }
+}

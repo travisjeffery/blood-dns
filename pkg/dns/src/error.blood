@@ -1,0 +1,29 @@
+/// Typed errors for the DNS resolver and transports.
+namespace dns
+
+/// Error returned by DNS transports, `/etc/resolv.conf` loaders, and resolver queries.
+@derive(Eq, Show)
+pub enum Error {
+    /// Wire encoding or decoding failed.
+    Wire(dns.wire.Error)
+    /// Response failed query correlation or sanity validation.
+    Validation(dns.wire.ValidationError)
+    /// Underlying socket, poller, or filesystem I/O error.
+    Io(std.sys.IoError)
+    /// Operating system error (for example from `std.sys.Random`).
+    Os(std.os.Errno)
+    /// TLS 1.3 handshake or record protection error during DoT.
+    Tls(tls.Error)
+    /// Query or handshake exceeded its configured timeout.
+    Timeout
+    /// No upstream DNS servers were configured.
+    NoServers
+    /// Configured TLS server name for DoT was invalid.
+    BadServerName { name: str }
+    /// CNAME chain cycled or exceeded `Config.max_cname_hops`.
+    CnameLoop { name: str, hops: u64 }
+    /// Server returned a non-`NoError` DNS response code.
+    ResponseError { rcode: dns.wire.RCode }
+    /// Transport protocol error (for example unexpected EOF mid-frame or HTTP failure).
+    Protocol { detail: str }
+}

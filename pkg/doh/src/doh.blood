@@ -1,0 +1,174 @@
+/// RFC 8484 DNS over HTTPS (DoH) transport over `http.Client` (POST and GET).
+///
+/// Note: Blood's `pkg/http` uses `pkg/tls`, which is pre-alpha and unaudited.
+/// See the README before using DoH in production.
+namespace dns.doh
+
+/// HTTP method used for RFC 8484 DNS-over-HTTPS exchanges.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    /// `POST` with raw DNS wire message body and `Content-Type: application/dns-message`.
+    Post
+    /// `GET` with `?dns=<base64url-no-pad>` query parameter (RFC 8484 §4.1).
+    Get
+}
+
+/// Configuration for a DNS-over-HTTPS endpoint (RFC 8484).
+@derive(Eq, Show)
+pub struct Config {
+    /// Full HTTPS DoH endpoint URL (for example `"https://cloudflare-dns.com/dns-query"`).
+    pub endpoint: str = "https://cloudflare-dns.com/dns-query"
+    /// HTTP method (`Method.Post` or `Method.Get`; default `Method.Post`).
+    pub method: Method = .Post
+    /// Total HTTP request timeout in milliseconds (default `5000`).
+    pub timeout_ms: u64 = 5_000
+    /// Maximum DNS response body size accepted in bytes (default `65535`).
+    pub max_response_bytes: u64 = 65_535
+    /// Set transaction ID to `0` on outgoing DoH requests per RFC 8484 §4.1 for HTTP caching,
+    /// then restore the caller's query ID on the returned response (default `true`).
+    pub zero_id: bool = true
+}
+
+/// Returns default DoH configuration (`https://cloudflare-dns.com/dns-query`, POST, 5 s timeout).
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Returns a DoH POST configuration targeting `endpoint`.
+pub fn Config.post(endpoint: str) -> Config {
+    Config { endpoint: endpoint.clone(), method: .Post }
+}
+
+/// Returns a DoH GET configuration targeting `endpoint`.
+pub fn Config.get(endpoint: str) -> Config {
+    Config { endpoint: endpoint.clone(), method: .Get }
+}
+
+/// Checks whether a `Content-Type` header value matches `application/dns-message`
+/// (ASCII case-insensitive media type, ignoring optional `; parameters`).
+priv fn is_dns_content_type(ct: str) -> bool {
+    let bs: [u8] = ct
+    let end: u64 = bs.len()
+    for i in 0..bs.len() {
+        if bs[i] == ';' {
+            end = i
+            break
+        }
+    }
+    let media_view: view str = ct[0..end]
+    let trimmed: str = media_view.trim()
+    let target: [u8] = dns.wire.DOH_MEDIA_TYPE
+    let tb: [u8] = trimmed
+    if tb.len() != target.len() {
+        return false
+    }
+    for i in 0..tb.len() {
+        let a: u8 = if tb[i] >= 'A' && tb[i] <= 'Z' { tb[i] + 32 } else { tb[i] }
+        if a != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds the `http.ClientRequest` for an RFC 8484 DoH query (POST or GET).
+pub fn build_request(config: Config, wire: [u8]) -> http.ClientRequest fails { dns.Error } {
+    let timeout = http.ClientTimeout {
+        connect_ms: config.timeout_ms
+        headers_ms: config.timeout_ms
+        total_ms: config.timeout_ms
+        idle_ms: config.timeout_ms
+    }
+    match config.method {
+        .Post => {
+            let body: Vec<u8> = Vec.with_capacity<u8>(wire.len())
+            body.push_bytes(wire)
+            let req0 = http.ClientRequest.post(config.endpoint)
+                .with_bytes_body(move body)
+                .with_timeout(timeout)
+                .with_max_response_bytes(config.max_response_bytes)
+            try {
+                req0.with_header("Content-Type", dns.wire.DOH_MEDIA_TYPE)?
+                    .with_header("Accept", dns.wire.DOH_MEDIA_TYPE)?
+            } catch {
+                _ => fail dns.Error.Protocol { detail: "failed to set DoH POST headers" }
+            }
+        }
+        .Get => {
+            let url: str = dns.wire.doh_encode_get_url(config.endpoint, wire)
+            let req0 = http.ClientRequest.get(url)
+                .with_timeout(timeout)
+                .with_max_response_bytes(config.max_response_bytes)
+            try {
+                req0.with_header("Accept", dns.wire.DOH_MEDIA_TYPE)?
+            } catch {
+                _ => fail dns.Error.Protocol { detail: "failed to set DoH GET headers" }
+            }
+        }
+    }
+}
+
+/// Executes one RFC 8484 DNS-over-HTTPS exchange through the active `http.Client` layer.
+pub fn exchange(config: Config, query: dns.wire.Message) -> dns.wire.Message needs { http.Client } fails { dns.Error } {
+    let orig_id: u16 = query.header.id
+    let wire_query: dns.wire.Message = if config.zero_id {
+        dns.wire.Message {
+            header: dns.wire.Header { id: 0, ..query.header }
+            ..query.clone()
+        }
+    } else {
+        query.clone()
+    }
+    let wire_bytes: Vec<u8> = try {
+        dns.wire.encode(wire_query)?
+    } catch {
+        err => fail dns.Error.Wire(err)
+    }
+
+    let req: http.ClientRequest = build_request(config, wire_bytes.view_of())?
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: .Timeout(_), .. } => fail dns.Error.Timeout
+        _ => fail dns.Error.Protocol { detail: "DoH HTTP transport request failed" }
+    }
+
+    if !resp.is_ok() {
+        fail dns.Error.Protocol { detail: "DoH server returned HTTP status ${resp.status}" }
+    }
+    if resp.header("content-type") is .Some(ct) {
+        if !is_dns_content_type(ct) {
+            fail dns.Error.Protocol { detail: "unexpected DoH Content-Type: $ct" }
+        }
+    }
+
+    let decoded: dns.wire.Message = try {
+        dns.wire.decode(resp.bytes())?
+    } catch {
+        err => fail dns.Error.Wire(err)
+    }
+    try {
+        dns.wire.validate_response(wire_query, decoded)?
+    } catch {
+        err => fail dns.Error.Validation(err)
+    }
+
+    if config.zero_id && orig_id != 0 {
+        dns.wire.Message {
+            header: dns.wire.Header { id: orig_id, ..decoded.header }
+            ..decoded
+        }
+    } else {
+        decoded
+    }
+}
+
+/// `dns.Transport` layer backed by RFC 8484 DNS over HTTPS (`http.Client`).
+///
+/// Compose with `dns.resolve_with_transport`, `dns.resolve_cached`, `dns.lookup_a_with_transport`,
+/// or `dns.lookup_srv_with_transport` inside `provide { http.Client.Host, dns.doh.DohTransport(cfg) }`.
+pub layer DohTransport(config: Config): dns.Transport needs { http.Client } {
+    fn exchange(query: dns.wire.Message) -> dns.wire.Message fails { dns.Error } {
+        dns.doh.exchange(config, query)?
+    }
+}

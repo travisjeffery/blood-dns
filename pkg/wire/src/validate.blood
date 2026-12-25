@@ -1,0 +1,472 @@
+/// Pure DNS response validation, `/etc/resolv.conf` parsing, RFC 2782 SRV priority/weight
+/// selection, RFC 8484 DoH URL/parameter helpers, and HashDoS-safe TTL response cache.
+namespace dns.wire
+
+/// Validates that `response` matches `query`:
+/// - `response.header.id == query.header.id`
+/// - `response.header.flags.qr == true`
+/// - When `query.questions` is non-empty, `response.questions[0]` matches case-insensitively on
+///   name and exactly on `rtype` and `rclass`.
+pub fn validate_response(query: Message, response: Message) fails { ValidationError } {
+    if response.header.id != query.header.id {
+        fail ValidationError.IdMismatch { expected: query.header.id, got: response.header.id }
+    }
+    if !response.header.flags.qr {
+        fail ValidationError.NotAResponse
+    }
+    if query.questions.len() > 0 {
+        if response.questions.len() == 0 {
+            fail ValidationError.QuestionMismatch
+        }
+        let q = query.questions[0]
+        let rq = response.questions[0]
+        if !Name.eq_ignore_case(q.name, rq.name) || q.rtype != rq.rtype || q.rclass != rq.rclass {
+            fail ValidationError.QuestionMismatch
+        }
+    }
+}
+
+/// Parsed representation of a POSIX `/etc/resolv.conf` configuration file.
+@derive(Eq, Show)
+pub struct ResolvConf {
+    /// Upstream nameserver IP addresses in declared order.
+    pub nameservers: Vec<std.sys.IpAddr> = []
+    /// Search list domain suffixes (from `search` or `domain` directives).
+    pub search: Vec<Name> = []
+    /// Threshold of dots before trying an unrooted name as-is (default `1`).
+    pub ndots: u8 = 1
+    /// Per-query timeout in seconds (default `5`).
+    pub timeout_secs: u8 = 5
+    /// Number of query attempts before giving up (default `2`).
+    pub attempts: u8 = 2
+}
+
+/// Parses POSIX `/etc/resolv.conf` text cleanly without touching the filesystem.
+///
+/// Recognizes `nameserver`, `search`, `domain`, and `options` (`ndots:`, `timeout:`, `attempts:`),
+/// strips `#` and `;` comments, and ignores malformed or unsupported lines.
+pub fn parse_resolv_conf(text: str) -> ResolvConf {
+    let conf = ResolvConf {}
+    let lines: Vec<str> = text.lines()
+    for li in 0..lines.len() {
+        let raw_line: str = strip_resolv_comment(lines[li])
+        let trimmed: str = raw_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let tokens: Vec<str> = split_ascii_ws(trimmed)
+        if tokens.len() < 2 {
+            continue
+        }
+        let key: str = tokens[0]
+        if key == "nameserver" {
+            let ip_text: str = strip_ipv6_zone(tokens[1])
+            if (try std.sys.IpAddr.parse(ip_text)).ok() is .Some(ip) {
+                conf.nameservers.push(ip)
+            }
+        } else if key == "search" || key == "domain" {
+            let domains: Vec<Name> = []
+            let limit: u64 = if key == "domain" { 2 } else { tokens.len() }
+            for ti in 1..limit {
+                if (try Name.parse(tokens[ti])).ok() is .Some(n) {
+                    domains.push(move n)
+                }
+            }
+            if domains.len() > 0 {
+                conf.search = move domains
+            }
+        } else if key == "options" {
+            for ti in 1..tokens.len() {
+                let opt: str = tokens[ti]
+                if opt.starts_with("ndots:") {
+                    if parse_u8_clamped(opt[6..], 15) is .Some(v) { conf.ndots = v }
+                } else if opt.starts_with("timeout:") {
+                    if parse_u8_clamped(opt[8..], 30) is .Some(v) && v > 0 { conf.timeout_secs = v }
+                } else if opt.starts_with("attempts:") {
+                    if parse_u8_clamped(opt[9..], 5) is .Some(v) && v > 0 { conf.attempts = v }
+                }
+            }
+        }
+    }
+    conf
+}
+
+priv fn strip_resolv_comment(line: str) -> str {
+    let bs: [u8] = line
+    for i in 0..bs.len() {
+        if bs[i] == '#' || bs[i] == ';' {
+            let head: view str = line[0..i]
+            return head.to_owned()
+        }
+    }
+    line.clone()
+}
+
+priv fn strip_ipv6_zone(token: str) -> str {
+    let bs: [u8] = token
+    for i in 0..bs.len() {
+        if bs[i] == '%' {
+            let head: view str = token[0..i]
+            return head.to_owned()
+        }
+    }
+    token.clone()
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r') {
+            i += 1
+        }
+        let start: u64 = i
+        while i < n && bs[i] != ' ' && bs[i] != '\t' && bs[i] != '\r' {
+            i += 1
+        }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn parse_u8_clamped(s: view str, max: u8) -> Option<u8> {
+    let parsed: Option<u64> = (try std.num.parse_u64(s)).ok()
+    match parsed {
+        .Some(v) => .Some(if v > max.to_u64() { max } else { v.to_u8() })
+        .None => .None
+    }
+}
+
+/// One RFC 2782 SRV target record extracted from a DNS response.
+@derive(Eq, Show)
+pub struct SrvTarget {
+    /// Lower numeric priority is tried first (RFC 2782).
+    pub priority: u16
+    /// Relative selection weight among records with the same priority (`0` = minimal weight).
+    pub weight: u16
+    /// TCP/UDP service port on `target`.
+    pub port: u16
+    /// Target host domain name.
+    pub target: Name
+}
+
+/// Constructs an RFC 2782 SRV query name `_<service>._<proto>.<domain>`.
+///
+/// Leading underscores on `service` or `proto` are optional and normalized automatically.
+pub fn srv_query_name(service: str, proto: str, domain: Name) -> Name fails { Error } {
+    if service.is_empty() {
+        fail Error.EmptyLabel { at: 0 }
+    }
+    if proto.is_empty() {
+        fail Error.EmptyLabel { at: 1 }
+    }
+    let svc_lbl: str = if service.starts_with("_") { service.clone() } else { "_$service" }
+    let proto_lbl: str = if proto.starts_with("_") { proto.clone() } else { "_$proto" }
+    let prefix: Name = Name.parse("$svc_lbl.$proto_lbl")?
+    Name.append(prefix, domain)?
+}
+
+/// Extracts all non-root (`target != "."`) `SRV` records from `msg.answers`.
+pub fn extract_srv_targets(msg: Message) -> Vec<SrvTarget> {
+    let out: Vec<SrvTarget> = []
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .SRV { priority, weight, port, target } {
+            // RFC 2782: a target of "." means the service is decidedly not available.
+            if !target.is_root() {
+                out.push(SrvTarget { priority, weight, port, target: target.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Sorts SRV targets ascending by `priority` (filtering out root `"."` targets),
+/// placing `weight == 0` entries before positive weights within each priority group per RFC 2782.
+pub fn sort_srv_by_priority(targets: [SrvTarget]) -> Vec<SrvTarget> {
+    let out: Vec<SrvTarget> = []
+    for i in 0..targets.len() {
+        if !targets[i].target.is_root() {
+            out.push(targets[i].clone())
+        }
+    }
+    out.sort_by { a, b =>
+        if a.priority < b.priority {
+            .Less
+        } else if a.priority > b.priority {
+            .Greater
+        } else if a.weight == 0 && b.weight > 0 {
+            .Less
+        } else if a.weight > 0 && b.weight == 0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Orders `targets` according to RFC 2782: ascending priority, with weighted random selection
+/// within each equal-priority group driven by `draws` (one uniform `u64` per step, falling back
+/// to `0` if `draws` has fewer elements than `targets`).
+pub fn select_srv_order(targets: [SrvTarget], draws: [u64]) -> Vec<SrvTarget> {
+    let sorted: Vec<SrvTarget> = sort_srv_by_priority(targets)
+    let n: u64 = sorted.len()
+    let result: Vec<SrvTarget> = Vec.with_capacity<SrvTarget>(n)
+    let draw_idx: u64 = 0
+    let group_start: u64 = 0
+
+    while group_start < n {
+        let prio: u16 = sorted[group_start].priority
+        let group_end: u64 = group_start + 1
+        while group_end < n && sorted[group_end].priority == prio {
+            group_end += 1
+        }
+        // Build remaining pool for this priority group.
+        let pool: Vec<SrvTarget> = Vec.with_capacity<SrvTarget>(group_end - group_start)
+        for i in group_start..group_end {
+            pool.push(sorted[i].clone())
+        }
+        while pool.len() > 0 {
+            let total_weight: u64 = 0
+            for i in 0..pool.len() {
+                total_weight += pool[i].weight.to_u64()
+            }
+            let raw_draw: u64 = if draw_idx < draws.len() { draws[draw_idx] } else { 0 }
+            draw_idx += 1
+            let chosen: u64 = if total_weight == 0 {
+                raw_draw % pool.len()
+            } else {
+                // RFC 2782: pick uniform value in 0..=total_weight; first entry whose running sum >= pick wins.
+                let target_sum: u64 = raw_draw % (total_weight + 1)
+                let running: u64 = 0
+                let picked: u64 = pool.len() - 1
+                for i in 0..pool.len() {
+                    running += pool[i].weight.to_u64()
+                    if running >= target_sum {
+                        picked = i
+                        break
+                    }
+                }
+                picked
+            }
+            result.push(pool[chosen].clone())
+            let _ = (try pool.remove(chosen)).ok()
+        }
+        group_start = group_end
+    }
+    result
+}
+
+/// Encodes a DNS wire query message as an RFC 8484 DoH GET URL (`?dns=<base64url-no-pad>`).
+pub fn doh_encode_get_url(endpoint: str, wire: [u8]) -> str {
+    let encoded: str = std.enc.base64_str(wire, .UrlNoPad)
+    let sep: str = if endpoint.contains("?") { "&" } else { "?" }
+    "${endpoint}${sep}dns=${encoded}"
+}
+
+/// Decodes an RFC 8484 base64url (no padding) `dns` query parameter into raw wire bytes.
+pub fn doh_decode_dns_param(param: str) -> Vec<u8> fails { Error } {
+    let bs: [u8] = param
+    try {
+        std.enc.base64_decode_vec(bs, .UrlNoPad)?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidText { at, detail: "invalid base64url dns parameter" }
+    }
+}
+
+/// Configuration for the in-memory DNS response TTL cache.
+@derive(Copy, Eq, Show)
+pub struct CacheConfig {
+    /// Minimum TTL floor in seconds applied to cached responses (default `5`).
+    pub min_ttl_secs: u32 = 5
+    /// Maximum TTL ceiling in seconds applied to cached responses (default `86400`).
+    pub max_ttl_secs: u32 = 86400
+    /// Maximum number of cached entries before oldest entries are evicted (default `1024`).
+    pub max_entries: u64 = 1024
+}
+
+/// Returns default TTL cache configuration (`min = 5s`, `max = 86400s`, `max_entries = 1024`).
+pub fn CacheConfig.default() -> CacheConfig {
+    CacheConfig {}
+}
+
+priv struct CacheEntry {
+    msg: Message
+    stored_at_ns: u64
+    expires_at_ns: u64
+    ttl_secs: u32
+}
+
+/// Pure, HashDoS-safe in-memory DNS response cache backed by `std.SecureMap` with monotonic
+/// nanosecond timestamps, TTL clamping, and bounded capacity.
+pub struct Cache {
+    priv config: CacheConfig
+    priv entries: std.SecureMap<Vec<u8>, CacheEntry>
+}
+
+/// Builds a canonical binary cache key from `(lowercased name, rtype, rclass)`.
+priv fn cache_key_bytes(name: Name, rtype: RecordType, rclass: Class) -> Vec<u8> {
+    let key_name: Vec<u8> = name.canonical_key()
+    let out = std.bytes.Bytes.with_capacity(key_name.len() + 4)
+    out.push_u16_be(rtype.code())
+    out.push_u16_be(rclass.code())
+    out.push_bytes(key_name.view_of())
+    out.into_vec()
+}
+
+/// Creates a new `Cache` seeded with an explicit 128-bit `SipKey` (pure, zero capabilities).
+pub fn Cache.with_key(config: CacheConfig, key: std.crypto.SipKey) -> Cache {
+    Cache {
+        config
+        entries: std.SecureMap.with_key<Vec<u8>, CacheEntry>(key)
+    }
+}
+
+/// Returns the number of entries currently stored in `c` (including any not yet pruned).
+pub fn Cache.len(c: Cache) -> u64 {
+    c.entries.len()
+}
+
+/// Removes all entries from `c`.
+pub fn Cache.clear(mut c: Cache) {
+    c.entries.clear()
+}
+
+/// Looks up a cached response for `(name, rtype, rclass)` at monotonic timestamp `now_ns`.
+///
+/// Returns `None` on miss or expiration (removing expired entries), and decrements returned
+/// record TTLs by the elapsed whole seconds since caching.
+pub fn Cache.get(mut c: Cache, name: Name, rtype: RecordType, rclass: Class, now_ns: u64) -> Option<Message> {
+    let key: Vec<u8> = cache_key_bytes(name, rtype, rclass)
+    let expired: bool = false
+    let result: Option<Message> = match c.entries.get_view(key) {
+        .None => .None
+        .Some(entry) => {
+            if now_ns >= entry.expires_at_ns {
+                expired = true
+                .None
+            } else {
+                let elapsed_secs: u64 = if now_ns >= entry.stored_at_ns {
+                    (now_ns - entry.stored_at_ns) / 1_000_000_000
+                } else {
+                    0
+                }
+                let msg: Message = entry.msg.clone()
+                adjust_record_ttls(mut msg.answers, elapsed_secs)
+                adjust_record_ttls(mut msg.authorities, elapsed_secs)
+                .Some(move msg)
+            }
+        }
+    }
+    if expired {
+        let _ = c.entries.remove(key)
+    }
+    result
+}
+
+/// Computes the effective cache TTL in seconds for `msg` clamped by `[min_ttl_secs, max_ttl_secs]`.
+/// Returns `None` if `msg` is not cacheable (for example truncated or server error without TTL).
+pub fn compute_cache_ttl(msg: Message, config: CacheConfig) -> Option<u32> {
+    if msg.header.flags.tc {
+        return .None
+    }
+    let rcode: RCode = msg.effective_rcode()
+    if !(rcode is .NoError || rcode is .NXDomain) {
+        return .None
+    }
+    let found: bool = false
+    let min_ttl: u32 = std.u32.MAX
+    for i in 0..msg.answers.len() {
+        let ttl: u32 = msg.answers[i].ttl
+        if !found || ttl < min_ttl {
+            min_ttl = ttl
+            found = true
+        }
+    }
+    if !found {
+        // Negative caching (RFC 2308): check SOA minimum / TTL in authority section.
+        for i in 0..msg.authorities.len() {
+            let rec = msg.authorities[i]
+            let neg_ttl: u32 = match rec.rdata {
+                .SOA { minimum, .. } => if minimum < rec.ttl { minimum } else { rec.ttl }
+                _ => rec.ttl
+            }
+            if !found || neg_ttl < min_ttl {
+                min_ttl = neg_ttl
+                found = true
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    let clamped: u32 = if min_ttl < config.min_ttl_secs {
+        config.min_ttl_secs
+    } else if min_ttl > config.max_ttl_secs {
+        config.max_ttl_secs
+    } else {
+        min_ttl
+    }
+    if clamped == 0 {
+        return .None
+    }
+    .Some(clamped)
+}
+
+/// Inserts `msg` into `c` at monotonic timestamp `now_ns` if it is cacheable and `max_entries > 0`.
+pub fn Cache.put(mut c: Cache, name: Name, rtype: RecordType, rclass: Class, move msg: Message, now_ns: u64) {
+    if c.config.max_entries == 0 {
+        return
+    }
+    let .Some(ttl_secs) = compute_cache_ttl(msg, c.config) else { return }
+    let key: Vec<u8> = cache_key_bytes(name, rtype, rclass)
+    if !c.entries.contains(key) && c.entries.len() >= c.config.max_entries {
+        let _ = c.evict_expired(now_ns)
+        if c.entries.len() >= c.config.max_entries {
+            // Evict earliest-expiring entry to stay within max_entries.
+            evict_soonest_expiring(mut c.entries)
+        }
+    }
+    let ttl_ns: u64 = ttl_secs.to_u64() * 1_000_000_000
+    let expires_at_ns: u64 = std.u64.saturating_add(now_ns, ttl_ns)
+    c.entries.insert(move key, CacheEntry { msg, stored_at_ns: now_ns, expires_at_ns, ttl_secs })
+}
+
+/// Evicts all expired entries at `now_ns` and returns how many were removed.
+pub fn Cache.evict_expired(mut c: Cache, now_ns: u64) -> u64 {
+    let before: u64 = c.entries.len()
+    c.entries.retain { _k, v => now_ns < v.expires_at_ns }
+    before - c.entries.len()
+}
+
+priv fn evict_soonest_expiring(mut entries: std.SecureMap<Vec<u8>, CacheEntry>) {
+    let keys: [Vec<u8>] = entries.keys_view()
+    let vals: [CacheEntry] = entries.values_view()
+    if keys.len() == 0 {
+        return
+    }
+    let best_idx: u64 = 0
+    let best_exp: u64 = vals[0].expires_at_ns
+    for i in 1..vals.len() {
+        if vals[i].expires_at_ns < best_exp {
+            best_exp = vals[i].expires_at_ns
+            best_idx = i
+        }
+    }
+    let drop_key: Vec<u8> = keys[best_idx].clone()
+    let _ = entries.remove(drop_key)
+}
+
+priv fn adjust_record_ttls(mut records: Vec<Record>, elapsed_secs: u64) {
+    for i in 0..records.len() {
+        if !(records[i].rtype is .OPT) {
+            let orig: u64 = records[i].ttl.to_u64()
+            records[i].ttl = if elapsed_secs >= orig { 0 } else { (orig - elapsed_secs).to_u32() }
+        }
+    }
+}

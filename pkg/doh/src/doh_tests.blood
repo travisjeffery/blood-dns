@@ -1,0 +1,95 @@
+/// Offline RFC 8484 DoH transport tests over `http.Client.Stub` covering POST, GET,
+/// headers, status/Content-Type validation, ID zeroing/restoration, and `DohTransport` integration.
+namespace dns.doh
+
+priv fn make_a_wire(id: u16, host: str, ip: str) -> Vec<u8> fails { dns.wire.Error, std.Malformed } {
+    let name = dns.wire.Name.parse(host)?
+    let addr = std.sys.Ipv4Addr.parse(ip)?
+    let resp = dns.wire.Message {
+        header: dns.wire.Header {
+            id
+            flags: dns.wire.Flags { qr: true, opcode: .Query, rd: true, ra: true, rcode: .NoError }
+            qdcount: 1
+            ancount: 1
+        }
+        questions: [dns.wire.Question { name: name.clone(), rtype: .A, rclass: .IN }]
+        answers: [dns.wire.Record { name, rtype: .A, rclass: .IN, ttl: 300, rdata: .A { addr } }]
+    }
+    dns.wire.encode(resp)?
+}
+
+priv fn dns_headers() -> http.ClientHeaders fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", dns.wire.DOH_MEDIA_TYPE)?
+    h
+}
+
+test "DoH POST sends application/dns-message, zeroes ID per RFC 8484, and restores caller ID" {
+    let reply_wire = make_a_wire(0, "example.com", "93.184.216.34")?
+    let route = http.StubRoute.ok(.Post, .Exact { path: "/dns-query" }, 200, dns_headers()?, move reply_wire)
+    let stub_cfg = http.ClientStubConfig.empty().with_route(move route)
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = Config.post("https://dns.example/dns-query")
+        let q = dns.wire.Message.query(0xBEEF, dns.wire.Name.parse("example.com")?, .A)
+        let resp = exchange(cfg, q)?
+
+        // Caller's transaction ID restored and answer decoded.
+        assert resp.header.id == 0xBEEF
+        assert resp.answers.len() == 1
+        assert resp.answers[0].rdata is .A { addr } && addr.text() == "93.184.216.34"
+
+        // Verify wire-level HTTP request details recorded by stub.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == .Post
+        assert reqs[0].headers.get("content-type") == .Some("application/dns-message")
+        assert reqs[0].headers.get("accept") == .Some("application/dns-message")
+        if reqs[0].body is .Bytes { data } {
+            let sent_msg = dns.wire.decode(data)?
+            assert sent_msg.header.id == 0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "DoH GET encodes base64url dns parameter and integrates with dns.Transport resolver" {
+    let reply_wire = make_a_wire(0, "example.com", "198.51.100.10")?
+    let route = http.StubRoute.ok(.Get, .Exact { path: "/dns-query" }, 200, dns_headers()?, move reply_wire)
+    let stub_cfg = http.ClientStubConfig.empty().with_route(move route)
+
+    provide { std.sys.Random.Fixed, http.Client.Stub(move stub_cfg), DohTransport(Config.get("https://dns.example/dns-query")) } {
+        let addrs = dns.lookup_a_with_transport("example.com", dns.Config.default())?
+        assert addrs.len() == 1 && addrs[0].text() == "198.51.100.10"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == .Get
+        assert reqs[0].url.starts_with("https://dns.example/dns-query?dns=")
+        assert reqs[0].headers.get("accept") == .Some("application/dns-message")
+    }
+}
+
+test "DoH rejects non-2xx status, wrong Content-Type, and timeouts with typed dns.Error" {
+    // 1. HTTP 502 status -> dns.Error.Protocol.
+    let r502 = http.StubRoute.text(.Post, .Exact { path: "/bad-status" }, 502, "bad gateway")
+    // 2. Wrong Content-Type -> dns.Error.Protocol.
+    let html_hdrs = http.ClientHeaders.new()
+    html_hdrs.set("Content-Type", "text/html; charset=utf-8")?
+    let r_ct = http.StubRoute.ok(.Post, .Exact { path: "/bad-ct" }, 200, move html_hdrs, std.bytes.of_str("<html></html>"))
+    // 3. HTTP timeout -> dns.Error.Timeout.
+    let r_to = http.StubRoute.err(.Post, .Exact { path: "/timeout" }, .Timeout(.Total))
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(move r502)
+        .with_route(move r_ct)
+        .with_route(move r_to)
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let q = dns.wire.Message.query(1, dns.wire.Name.parse("example.com")?, .A)
+        assert (try exchange(Config.post("https://dns.example/bad-status"), q)) is .Err(dns.Error.Protocol { .. })
+        assert (try exchange(Config.post("https://dns.example/bad-ct"), q)) is .Err(dns.Error.Protocol { .. })
+        assert (try exchange(Config.post("https://dns.example/timeout"), q)) is .Err(dns.Error.Timeout)
+    }
+}

@@ -1,0 +1,247 @@
+/// DNS questions, EDNS0 OPT pseudo-records (RFC 6891), typed resource record RDATA,
+/// resource records, and complete DNS messages.
+namespace dns.wire
+
+/// A single entry in the DNS question section (RFC 1035 §4.1.2).
+@derive(Eq, Show)
+pub struct Question {
+    /// Queried domain name.
+    pub name: Name
+    /// Queried resource record type.
+    pub rtype: RecordType
+    /// Queried class (normally `Class.IN`).
+    pub rclass: Class = .IN
+}
+
+/// One EDNS0 option `(OPTION-CODE, OPTION-DATA)` carried inside an OPT RDATA (RFC 6891 §6.1.2).
+@derive(Eq, Show)
+pub struct EdnsOption {
+    /// 16-bit IANA EDNS0 option code.
+    pub code: u16
+    /// Raw option payload bytes.
+    pub data: Vec<u8> = []
+}
+
+/// Structured view of an RFC 6891 EDNS0 OPT pseudo-record.
+@derive(Eq, Show)
+pub struct Edns0 {
+    /// Requestor's UDP payload size (stored in the OPT RR `CLASS` field).
+    pub udp_payload_size: u16 = DEFAULT_EDNS_UDP_PAYLOAD
+    /// Upper 8 bits of the extended 12-bit RCODE (stored in bits 24..31 of OPT `TTL`).
+    pub extended_rcode: u8 = 0
+    /// EDNS version number (`0` for EDNS0, stored in bits 16..23 of OPT `TTL`).
+    pub version: u8 = 0
+    /// DNSSEC OK (DO) flag (bit 15 of OPT `TTL`, RFC 3225).
+    pub dnssec_ok: bool = false
+    /// Remaining 15 reserved Z bits in OPT `TTL` (must be `0` in RFC 6891).
+    pub z_flags: u16 = 0
+    /// Variable-length list of EDNS0 options.
+    pub options: Vec<EdnsOption> = []
+}
+
+/// Returns a standard EDNS0 configuration with `DEFAULT_EDNS_UDP_PAYLOAD` (1232 bytes) and `DO = false`.
+pub fn Edns0.default() -> Edns0 {
+    Edns0 {}
+}
+
+/// Converts `e` into its RFC 6891 OPT resource record (`NAME = "."`, `TYPE = OPT`).
+pub fn Edns0.to_record(e: Edns0) -> Record {
+    let do_bit: u32 = if e.dnssec_ok { 0x8000 } else { 0 }
+    let ttl: u32 = (e.extended_rcode.to_u32() << 24)
+        | (e.version.to_u32() << 16)
+        | do_bit
+        | (e.z_flags.to_u32() & 0x7FFF)
+    Record {
+        name: Name.root()
+        rtype: .OPT
+        rclass: Class.from_code(e.udp_payload_size)
+        ttl
+        rdata: .OPT { options: e.options.clone() }
+    }
+}
+
+/// Extracts an `Edns0` struct from an OPT resource record, or `None` if `r` is not an OPT record.
+pub fn Edns0.from_record(r: Record) -> Option<Edns0> {
+    if !(r.rtype is .OPT) {
+        return .None
+    }
+    let options: Vec<EdnsOption> = match r.rdata {
+        .OPT { options } => options.clone()
+        _ => return .None
+    }
+    .Some(Edns0 {
+        udp_payload_size: r.rclass.code()
+        extended_rcode: ((r.ttl >> 24) & 0xFF).to_u8()
+        version: ((r.ttl >> 16) & 0xFF).to_u8()
+        dnssec_ok: (r.ttl & 0x8000) != 0
+        z_flags: (r.ttl & 0x7FFF).to_u16()
+        options
+    })
+}
+
+/// Typed resource record payload (RFC 1035, RFC 2782, RFC 3596, RFC 6891, RFC 8659).
+@derive(Eq, Show)
+pub enum RData {
+    /// IPv4 address (`A`, type 1).
+    A { addr: std.sys.Ipv4Addr }
+    /// IPv6 address (`AAAA`, type 28).
+    AAAA { addr: std.sys.Ipv6Addr }
+    /// Canonical name alias (`CNAME`, type 5).
+    CNAME { target: Name }
+    /// Authoritative name server (`NS`, type 2).
+    NS { nsdname: Name }
+    /// Domain name pointer (`PTR`, type 12).
+    PTR { ptrdname: Name }
+    /// Mail exchange (`MX`, type 15).
+    MX { preference: u16, exchange: Name }
+    /// One or more `<character-string>` octets (`TXT`, type 16).
+    TXT { strings: Vec<Vec<u8>> }
+    /// Start of authority (`SOA`, type 6).
+    SOA {
+        mname: Name
+        rname: Name
+        serial: u32
+        refresh: u32
+        retry: u32
+        expire: u32
+        minimum: u32
+    }
+    /// Service locator (`SRV`, type 33, RFC 2782).
+    SRV { priority: u16, weight: u16, port: u16, target: Name }
+    /// Certification Authority Authorization (`CAA`, type 257, RFC 8659).
+    CAA { flags: u8, tag: str, value: Vec<u8> }
+    /// EDNS0 OPT pseudo-record options (`OPT`, type 41, RFC 6891).
+    OPT { options: Vec<EdnsOption> }
+    /// Raw RDATA for any RRTYPE not explicitly decoded above.
+    Unknown { rtype: u16, data: Vec<u8> }
+}
+
+/// Returns the `RecordType` corresponding to `rdata`.
+pub fn RData.record_type(rdata: RData) -> RecordType {
+    match rdata {
+        .A { .. } => .A
+        .AAAA { .. } => .AAAA
+        .CNAME { .. } => .CNAME
+        .NS { .. } => .NS
+        .PTR { .. } => .PTR
+        .MX { .. } => .MX
+        .TXT { .. } => .TXT
+        .SOA { .. } => .SOA
+        .SRV { .. } => .SRV
+        .CAA { .. } => .CAA
+        .OPT { .. } => .OPT
+        .Unknown { rtype, .. } => RecordType.from_code(rtype)
+    }
+}
+
+/// Concatenates all `<character-string>` segments of a TXT record into a single byte vector.
+pub fn txt_joined_bytes(strings: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for i in 0..strings.len() {
+        total += strings[i].len()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0..strings.len() {
+        out.push_bytes(strings[i].view_of())
+    }
+    out
+}
+
+/// Concatenates all `<character-string>` segments of a TXT record and validates UTF-8.
+pub fn txt_joined_utf8(strings: [Vec<u8>]) -> str fails { Error } {
+    let raw: Vec<u8> = txt_joined_bytes(strings)
+    try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidText { at, detail: "TXT record is not valid UTF-8" }
+    }
+}
+
+/// A single DNS resource record (RFC 1035 §4.1.3).
+@derive(Eq, Show)
+pub struct Record {
+    /// Owner domain name.
+    pub name: Name
+    /// Resource record type.
+    pub rtype: RecordType
+    /// Resource record class (for `OPT`, carries the requestor UDP payload size).
+    pub rclass: Class = .IN
+    /// Time to live in seconds (for `OPT`, carries extended RCODE, EDNS version, and flags).
+    pub ttl: u32 = 0
+    /// Decoded resource record payload.
+    pub rdata: RData
+}
+
+/// A complete RFC 1035 DNS message (query or response).
+@derive(Eq, Show)
+pub struct Message {
+    /// Message header (section counts are recomputed from vector lengths on encode).
+    pub header: Header = Header {}
+    /// Question section entries.
+    pub questions: Vec<Question> = []
+    /// Answer section resource records.
+    pub answers: Vec<Record> = []
+    /// Authority section resource records.
+    pub authorities: Vec<Record> = []
+    /// Additional section resource records (including any EDNS0 OPT pseudo-record).
+    pub additionals: Vec<Record> = []
+}
+
+/// Builds a standard recursive IN query (`QR=0`, `Opcode=Query`, `RD=1`) for `(name, rtype)`.
+pub fn Message.query(id: u16, move name: Name, rtype: RecordType) -> Message {
+    Message {
+        header: Header {
+            id
+            flags: Flags { qr: false, opcode: .Query, rd: true, rcode: .NoError }
+            qdcount: 1
+        }
+        questions: [Question { name, rtype, rclass: .IN }]
+    }
+}
+
+/// Builds a standard recursive IN query with an EDNS0 OPT pseudo-record attached in `additionals`.
+pub fn Message.query_edns(id: u16, move name: Name, rtype: RecordType, edns: Edns0) -> Message {
+    Message {
+        header: Header {
+            id
+            flags: Flags { qr: false, opcode: .Query, rd: true, rcode: .NoError }
+            qdcount: 1
+            arcount: 1
+        }
+        questions: [Question { name, rtype, rclass: .IN }]
+        additionals: [edns.to_record()]
+    }
+}
+
+/// Returns the first EDNS0 OPT pseudo-record in `m.additionals`, if present.
+pub fn Message.edns0(m: Message) -> Option<Edns0> {
+    for i in 0..m.additionals.len() {
+        if Edns0.from_record(m.additionals[i]) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Replaces any existing OPT pseudo-record in `m.additionals` with `edns`, or appends one.
+pub fn Message.set_edns0(mut m: Message, edns: Edns0) {
+    let opt: Record = edns.to_record()
+    for i in 0..m.additionals.len() {
+        if m.additionals[i].rtype is .OPT {
+            let _ = std.mem.replace(mut m.additionals[i], move opt)
+            return
+        }
+    }
+    m.additionals.push(move opt)
+    m.header.arcount = m.additionals.len().to_u16()
+}
+
+/// Returns the effective 12-bit RCODE combining the header's low 4 bits with
+/// any EDNS0 OPT record's upper 8 extended RCODE bits (RFC 6891 §6.1.3).
+pub fn Message.effective_rcode(m: Message) -> RCode {
+    let lo: u16 = m.header.flags.rcode.code() & 0x000F
+    match m.edns0() {
+        .Some(e) => RCode.from_code((e.extended_rcode.to_u16() << 4) | lo)
+        .None => m.header.flags.rcode
+    }
+}

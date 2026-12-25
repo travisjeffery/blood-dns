@@ -1,0 +1,5 @@
+/// `dns.wire`: pure-Blood RFC 1035 and EDNS0 (RFC 6891) DNS wire codec (`caps: []`).
+namespace dns.wire
+
+/// Library semantic version string.
+pub const VERSION: str = "0.1.0"

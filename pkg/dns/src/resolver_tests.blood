@@ -1,0 +1,240 @@
+/// Resolver unit tests using deterministic mock transports, `Clock.Test`, `MemFs`,
+/// and `PoolTasks`: CNAME chasing, loop detection, TTL caching, SRV discovery, and batching.
+namespace dns
+
+@derive(Copy)
+priv struct MockState {
+    calls: u64 = 0
+}
+
+/// Deterministic mock transport serving CNAME chains, loops, A/AAAA/TXT/MX/SRV, and NXDOMAIN.
+priv layer MockTransport(move state: std.sync.Shared<std.sync.Mutex<MockState>>): Transport {
+    fn exchange(query: dns.wire.Message) -> dns.wire.Message fails { Error } {
+        std.sync.Shared.with_mutex(state, { mut st => st.calls += 1 })
+        let q = query.questions[0]
+        let name: str = q.name.to_lowercase().to_ascii()
+        let answers: Vec<dns.wire.Record> = []
+        let rcode: dns.wire.RCode = .NoError
+
+        if name == "alias1.example.com" && q.rtype == .A {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .CNAME
+                rclass: .IN
+                ttl: 60
+                rdata: .CNAME { target: dns.wire.Name.parse("alias2.example.com") ?? dns.wire.Name.root() }
+            })
+        } else if name == "alias2.example.com" && q.rtype == .A {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .CNAME
+                rclass: .IN
+                ttl: 60
+                rdata: .CNAME { target: dns.wire.Name.parse("final.example.com") ?? dns.wire.Name.root() }
+            })
+        } else if name == "final.example.com" && q.rtype == .A {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .A
+                rclass: .IN
+                ttl: 120
+                rdata: .A { addr: std.sys.Ipv4Addr.from_octets([93, 184, 216, 34]) }
+            })
+        } else if name == "loop-a.example.com" {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .CNAME
+                rclass: .IN
+                ttl: 60
+                rdata: .CNAME { target: dns.wire.Name.parse("loop-b.example.com") ?? dns.wire.Name.root() }
+            })
+        } else if name == "loop-b.example.com" {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .CNAME
+                rclass: .IN
+                ttl: 60
+                rdata: .CNAME { target: dns.wire.Name.parse("loop-a.example.com") ?? dns.wire.Name.root() }
+            })
+        } else if name == "v6.example.com" && q.rtype == .AAAA {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .AAAA
+                rclass: .IN
+                ttl: 60
+                rdata: .AAAA { addr: std.sys.Ipv6Addr.LOCALHOST }
+            })
+        } else if name == "txt.example.com" && q.rtype == .TXT {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .TXT
+                rclass: .IN
+                ttl: 60
+                rdata: .TXT { strings: [std.bytes.of_str("hello "), std.bytes.of_str("blood")] }
+            })
+        } else if name == "mail.example.com" && q.rtype == .MX {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .MX
+                rclass: .IN
+                ttl: 60
+                rdata: .MX { preference: 20, exchange: dns.wire.Name.parse("mx2.example.com") ?? dns.wire.Name.root() }
+            })
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .MX
+                rclass: .IN
+                ttl: 60
+                rdata: .MX { preference: 10, exchange: dns.wire.Name.parse("mx1.example.com") ?? dns.wire.Name.root() }
+            })
+        } else if name == "_grpc._tcp.example.com" && q.rtype == .SRV {
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .SRV
+                rclass: .IN
+                ttl: 60
+                rdata: .SRV { priority: 20, weight: 10, port: 50051, target: dns.wire.Name.parse("backup.example.com") ?? dns.wire.Name.root() }
+            })
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .SRV
+                rclass: .IN
+                ttl: 60
+                rdata: .SRV { priority: 10, weight: 80, port: 50051, target: dns.wire.Name.parse("primary-a.example.com") ?? dns.wire.Name.root() }
+            })
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .SRV
+                rclass: .IN
+                ttl: 60
+                rdata: .SRV { priority: 10, weight: 20, port: 50052, target: dns.wire.Name.parse("primary-b.example.com") ?? dns.wire.Name.root() }
+            })
+            answers.push(dns.wire.Record {
+                name: q.name.clone()
+                rtype: .SRV
+                rclass: .IN
+                ttl: 60
+                rdata: .SRV { priority: 1, weight: 1, port: 0, target: dns.wire.Name.root() }
+            })
+        } else {
+            rcode = .NXDomain
+        }
+
+        dns.wire.Message {
+            header: dns.wire.Header {
+                id: query.header.id
+                flags: dns.wire.Flags { qr: true, opcode: .Query, rd: true, ra: true, rcode }
+                qdcount: 1
+                ancount: answers.len().to_u16()
+            }
+            questions: [q.clone()]
+            answers
+        }
+    }
+}
+
+test "resolver follows multi-hop CNAME chain and enforces cycle and hop limits" {
+    let st = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Random.Fixed, MockTransport(st.share()) } {
+        let cfg = Config.default()
+        let addrs = lookup_a_with_transport("alias1.example.com", cfg)?
+        assert addrs.len() == 1 && addrs[0].text() == "93.184.216.34"
+
+        // Cycle loop-a -> loop-b -> loop-a fails Error.CnameLoop.
+        assert (try lookup_a_with_transport("loop-a.example.com", cfg)) is .Err(Error.CnameLoop { .. })
+
+        // Hop limit of 1 rejects 2-hop chain alias1 -> alias2 -> final.
+        let tight = Config { max_cname_hops: 1, ..cfg.clone() }
+        assert (try lookup_a_with_transport("alias1.example.com", tight)) is .Err(Error.CnameLoop { hops: 2, .. })
+
+        // Unknown domain fails Error.ResponseError(NXDomain).
+        assert (try lookup_a_with_transport("missing.example.com", cfg)) is .Err(Error.ResponseError { rcode: .NXDomain })
+    }
+}
+
+test "resolver handles AAAA, TXT, sorted MX, and RFC 2782 SRV service discovery" {
+    let st = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Random.Fixed, MockTransport(st.share()) } {
+        let cfg = Config.default()
+        let v6 = lookup_aaaa_with_transport("v6.example.com", cfg)?
+        assert v6.len() == 1 && v6[0] == std.sys.Ipv6Addr.LOCALHOST
+
+        let txts = lookup_txt_with_transport("txt.example.com", cfg)?
+        assert txts.len() == 1 && txts[0] == "hello blood"
+
+        let mxs = lookup_mx_with_transport("mail.example.com", cfg)?
+        assert mxs.len() == 2 && mxs[0].0 == 10 && mxs[0].1.to_ascii() == "mx1.example.com" && mxs[1].0 == 20
+
+        let srvs = lookup_srv_with_transport("grpc", "tcp", "example.com", cfg)?
+        // Root target filtered out -> 3 targets, priority 10 entries before priority 20 backup.
+        assert srvs.len() == 3
+        assert srvs[0].priority == 10 && srvs[1].priority == 10
+        assert srvs[2].priority == 20 && srvs[2].target.to_ascii() == "backup.example.com"
+    }
+}
+
+test "resolve_cached serves cached answers until TTL expires on virtual clock" {
+    let st = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, MockTransport(st.share()) } {
+        let cfg = Config.default()
+        let cache = new_cache(dns.wire.CacheConfig { min_ttl_secs: 5, max_ttl_secs: 300, max_entries: 64 })?
+        let name = dns.wire.Name.parse("final.example.com")?
+
+        let r1 = resolve_cached(mut cache, name, .A, cfg)?
+        assert r1.answers.len() == 1 && r1.answers[0].ttl == 120
+        assert std.sync.Shared.with_mutex(st, { s => s.calls }) == 1
+
+        // Advance 30s -> cache hit, transport NOT called again, remaining TTL = 90s.
+        std.sys.Clock.TestControl.advance(std.time.seconds(30))
+        let r2 = resolve_cached(mut cache, name, .A, cfg)?
+        assert r2.answers[0].ttl == 90
+        assert std.sync.Shared.with_mutex(st, { s => s.calls }) == 1
+
+        // Advance another 100s (total 130s > 120s) -> expired, re-fetches from transport.
+        std.sys.Clock.TestControl.advance(std.time.seconds(100))
+        let r3 = resolve_cached(mut cache, name, .A, cfg)?
+        assert r3.answers[0].ttl == 120
+        assert std.sync.Shared.with_mutex(st, { s => s.calls }) == 2
+    }
+}
+
+test "resolve_many_with_transport resolves concurrent queries in input order" {
+    let st = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, MockTransport(st.share()) } {
+        let cfg = Config.default()
+        let queries: Vec<(dns.wire.Name, dns.wire.RecordType)> = [
+            (dns.wire.Name.parse("final.example.com")?, .A)
+            (dns.wire.Name.parse("v6.example.com")?, .AAAA)
+            (dns.wire.Name.parse("nope.example.com")?, .A)
+        ]
+        let results = resolve_many_with_transport(queries.view_of(), cfg)
+        assert results.len() == 3
+        assert results[0] is .Ok(_)
+        assert results[1] is .Ok(_)
+        assert results[2] is .Err(Error.ResponseError { rcode: .NXDomain })
+    }
+}
+
+test "load_resolv_conf and Config.from_system read /etc/resolv.conf from MemFs" {
+    provide { std.sys.MemFs } {
+        // Missing /etc/resolv.conf falls back cleanly to Config.default().
+        let fallback = Config.from_system()
+        assert fallback.servers.len() == 2
+
+        // Populated /etc/resolv.conf is parsed into Upstream.Udp servers.
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.write_text("/etc/resolv.conf", "nameserver 9.9.9.9\noptions timeout:4 attempts:3\n")?
+        let sys_cfg = Config.from_system()
+        assert sys_cfg.servers.len() == 1
+        assert sys_cfg.timeout_ms == 4_000 && sys_cfg.retries == 2
+        assert sys_cfg.servers[0] is .Udp { addr } && addr.ip().text() == "9.9.9.9" && addr.port() == 53
+    }
+}

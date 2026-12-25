@@ -1,0 +1,394 @@
+/// Core DNS protocol constants, opcodes, response codes, record types, classes, and headers.
+namespace dns.wire
+
+/// Fixed byte length of an RFC 1035 DNS message header.
+pub const DNS_HEADER_LEN: u64 = 12
+
+/// Maximum octet length of a single DNS label (RFC 1035 §2.3.4).
+pub const MAX_LABEL_LEN: u64 = 63
+
+/// Maximum total wire octet length of a DNS domain name including the root zero byte (RFC 1035 §2.3.4).
+pub const MAX_NAME_WIRE_LEN: u64 = 255
+
+/// Legacy RFC 1035 UDP DNS payload ceiling without EDNS0.
+pub const MAX_UDP_PAYLOAD_LEGACY: u16 = 512
+
+/// Default EDNS0 requestor UDP payload size (DNS Flag Day 2020 fragmentation-safe value).
+pub const DEFAULT_EDNS_UDP_PAYLOAD: u16 = 1232
+
+/// Maximum wire length of a DNS message over TCP or EDNS0 (16-bit length prefix).
+pub const MAX_DNS_MESSAGE_LEN: u64 = 65535
+
+/// Standard DNS over UDP/TCP port (RFC 1035).
+pub const DEFAULT_DNS_PORT: u16 = 53
+
+/// Standard DNS over TLS (DoT) port (RFC 7858).
+pub const DEFAULT_DOT_PORT: u16 = 853
+
+/// Standard DNS over HTTPS (DoH) port (RFC 8484).
+pub const DEFAULT_DOH_PORT: u16 = 443
+
+/// RFC 8484 media type for DNS wire messages over HTTP.
+pub const DOH_MEDIA_TYPE: str = "application/dns-message"
+
+/// DNS header 4-bit operation code (RFC 1035 §4.1.1, RFC 1996, RFC 2136).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Opcode {
+    /// Standard query (`0`).
+    Query
+    /// Inverse query (`1`, obsolete).
+    IQuery
+    /// Server status request (`2`).
+    Status
+    /// Zone change notification (`4`, RFC 1996).
+    Notify
+    /// Dynamic DNS update (`5`, RFC 2136).
+    Update
+    /// Unassigned or vendor-specific 4-bit opcode.
+    Other(u8)
+}
+
+/// Returns the 4-bit wire value of `op`.
+pub fn Opcode.code(op: Opcode) -> u8 {
+    match op {
+        .Query => 0
+        .IQuery => 1
+        .Status => 2
+        .Notify => 4
+        .Update => 5
+        .Other(v) => v & 0x0F
+    }
+}
+
+/// Decodes a 4-bit wire opcode value into an `Opcode`.
+pub fn Opcode.from_code(code: u8) -> Opcode {
+    match code & 0x0F {
+        0 => .Query
+        1 => .IQuery
+        2 => .Status
+        4 => .Notify
+        5 => .Update
+        v => .Other(v)
+    }
+}
+
+/// DNS response code (4-bit RFC 1035 RCODE extended to 12 bits via EDNS0 RFC 6891).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RCode {
+    /// No error condition (`0`).
+    NoError
+    /// Format error: server could not interpret query (`1`).
+    FormErr
+    /// Server failure (`2`).
+    ServFail
+    /// Non-existent domain (`3`).
+    NXDomain
+    /// Not implemented (`4`).
+    NotImp
+    /// Query refused by policy (`5`).
+    Refused
+    /// Name exists when it should not (`6`, RFC 2136).
+    YXDomain
+    /// RRSet exists when it should not (`7`, RFC 2136).
+    YXRRSet
+    /// RRSet that should exist does not (`8`, RFC 2136).
+    NXRRSet
+    /// Server not authoritative for zone (`9`, RFC 2136).
+    NotAuth
+    /// Name not contained in zone (`10`, RFC 2136).
+    NotZone
+    /// Bad OPT version (`16`, RFC 6891).
+    BadVers
+    /// Any other 12-bit response code.
+    Other(u16)
+}
+
+/// Returns the 12-bit numeric code of `rc`.
+pub fn RCode.code(rc: RCode) -> u16 {
+    match rc {
+        .NoError => 0
+        .FormErr => 1
+        .ServFail => 2
+        .NXDomain => 3
+        .NotImp => 4
+        .Refused => 5
+        .YXDomain => 6
+        .YXRRSet => 7
+        .NXRRSet => 8
+        .NotAuth => 9
+        .NotZone => 10
+        .BadVers => 16
+        .Other(v) => v & 0x0FFF
+    }
+}
+
+/// Decodes a 4-bit or 12-bit wire RCODE value into an `RCode`.
+pub fn RCode.from_code(code: u16) -> RCode {
+    match code & 0x0FFF {
+        0 => .NoError
+        1 => .FormErr
+        2 => .ServFail
+        3 => .NXDomain
+        4 => .NotImp
+        5 => .Refused
+        6 => .YXDomain
+        7 => .YXRRSet
+        8 => .NXRRSet
+        9 => .NotAuth
+        10 => .NotZone
+        16 => .BadVers
+        v => .Other(v)
+    }
+}
+
+/// DNS resource record / query type (RFC 1035, RFC 2782, RFC 3596, RFC 6891, RFC 8659).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RecordType {
+    /// IPv4 host address (`1`).
+    A
+    /// Authoritative name server (`2`).
+    NS
+    /// Canonical name for an alias (`5`).
+    CNAME
+    /// Start of a zone of authority (`6`).
+    SOA
+    /// Domain name pointer (`12`).
+    PTR
+    /// Mail exchange (`15`).
+    MX
+    /// Text strings (`16`).
+    TXT
+    /// IPv6 host address (`28`).
+    AAAA
+    /// Service locator (`33`, RFC 2782).
+    SRV
+    /// EDNS0 pseudo-record (`41`, RFC 6891).
+    OPT
+    /// Wildcard QTYPE matching any record (`255`).
+    ANY
+    /// Certification Authority Authorization (`257`, RFC 8659).
+    CAA
+    /// Any other 16-bit RRTYPE preserved losslessly.
+    Unknown(u16)
+}
+
+/// Returns the 16-bit wire TYPE value for `rt`.
+pub fn RecordType.code(rt: RecordType) -> u16 {
+    match rt {
+        .A => 1
+        .NS => 2
+        .CNAME => 5
+        .SOA => 6
+        .PTR => 12
+        .MX => 15
+        .TXT => 16
+        .AAAA => 28
+        .SRV => 33
+        .OPT => 41
+        .ANY => 255
+        .CAA => 257
+        .Unknown(v) => v
+    }
+}
+
+/// Decodes a 16-bit wire TYPE code into a `RecordType`.
+pub fn RecordType.from_code(code: u16) -> RecordType {
+    match code {
+        1 => .A
+        2 => .NS
+        5 => .CNAME
+        6 => .SOA
+        12 => .PTR
+        15 => .MX
+        16 => .TXT
+        28 => .AAAA
+        33 => .SRV
+        41 => .OPT
+        255 => .ANY
+        257 => .CAA
+        v => .Unknown(v)
+    }
+}
+
+/// Returns the standard mnemonic name for known types, or `"TYPE<n>"` (RFC 3597) for unknown types.
+pub fn RecordType.mnemonic(rt: RecordType) -> str {
+    match rt {
+        .A => "A"
+        .NS => "NS"
+        .CNAME => "CNAME"
+        .SOA => "SOA"
+        .PTR => "PTR"
+        .MX => "MX"
+        .TXT => "TXT"
+        .AAAA => "AAAA"
+        .SRV => "SRV"
+        .OPT => "OPT"
+        .ANY => "ANY"
+        .CAA => "CAA"
+        .Unknown(v) => "TYPE$v"
+    }
+}
+
+/// Parses an ASCII case-insensitive record type mnemonic (such as `"A"`, `"aaaa"`, `"SRV"`, or `"TYPE65"`).
+pub fn RecordType.parse(text: str) -> Option<RecordType> {
+    let upper: str = ascii_upper_str(text)
+    match upper {
+        "A" => .Some(.A)
+        "NS" => .Some(.NS)
+        "CNAME" => .Some(.CNAME)
+        "SOA" => .Some(.SOA)
+        "PTR" => .Some(.PTR)
+        "MX" => .Some(.MX)
+        "TXT" => .Some(.TXT)
+        "AAAA" => .Some(.AAAA)
+        "SRV" => .Some(.SRV)
+        "OPT" => .Some(.OPT)
+        "ANY" => .Some(.ANY)
+        "CAA" => .Some(.CAA)
+        _ => {
+            if upper.starts_with("TYPE") && upper.len() > 4 {
+                let tail: view str = upper[4..]
+                let parsed: Option<u64> = (try std.num.parse_u64(tail)).ok()
+                if parsed is .Some(n) && n <= 65535 {
+                    return .Some(RecordType.from_code(n.to_u16()))
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// DNS resource record / query class (RFC 1035 §3.2.4, §3.2.5).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Class {
+    /// Internet (`1`).
+    IN
+    /// CSNET (`2`, obsolete).
+    CS
+    /// CHAOS (`3`).
+    CH
+    /// Hesiod (`4`).
+    HS
+    /// NONE (`254`, RFC 2136).
+    NONE
+    /// Wildcard QCLASS matching any class (`255`).
+    ANY
+    /// Any other 16-bit class value (including OPT UDP payload size when inspected raw).
+    Other(u16)
+}
+
+/// Returns the 16-bit wire CLASS code for `cls`.
+pub fn Class.code(cls: Class) -> u16 {
+    match cls {
+        .IN => 1
+        .CS => 2
+        .CH => 3
+        .HS => 4
+        .NONE => 254
+        .ANY => 255
+        .Other(v) => v
+    }
+}
+
+/// Decodes a 16-bit wire CLASS value into a `Class`.
+pub fn Class.from_code(code: u16) -> Class {
+    match code {
+        1 => .IN
+        2 => .CS
+        3 => .CH
+        4 => .HS
+        254 => .NONE
+        255 => .ANY
+        v => .Other(v)
+    }
+}
+
+/// Unpacked 16-bit DNS header flags word (RFC 1035 §4.1.1, RFC 4035 §3.2).
+@derive(Copy, Eq, Show)
+pub struct Flags {
+    /// Query (`false`) or Response (`true`).
+    pub qr: bool = false
+    /// 4-bit operation code.
+    pub opcode: Opcode = .Query
+    /// Authoritative Answer.
+    pub aa: bool = false
+    /// Message was truncated due to transport length limits.
+    pub tc: bool = false
+    /// Recursion Desired.
+    pub rd: bool = true
+    /// Recursion Available.
+    pub ra: bool = false
+    /// Reserved Z bit (must be `false` in RFC 1035).
+    pub z: bool = false
+    /// Authentic Data bit (DNSSEC, RFC 4035).
+    pub ad: bool = false
+    /// Checking Disabled bit (DNSSEC, RFC 4035).
+    pub cd: bool = false
+    /// Low 4-bit response code stored in the DNS header.
+    pub rcode: RCode = .NoError
+}
+
+/// Packs `f` into the 16-bit big-endian DNS header flags field.
+pub fn Flags.to_u16(f: Flags) -> u16 {
+    let bits: u16 = 0
+    if f.qr { bits |= 0x8000 }
+    bits |= (f.opcode.code().to_u16() & 0x0F) << 11
+    if f.aa { bits |= 0x0400 }
+    if f.tc { bits |= 0x0200 }
+    if f.rd { bits |= 0x0100 }
+    if f.ra { bits |= 0x0080 }
+    if f.z { bits |= 0x0040 }
+    if f.ad { bits |= 0x0020 }
+    if f.cd { bits |= 0x0010 }
+    bits |= f.rcode.code() & 0x000F
+    bits
+}
+
+/// Unpacks the 16-bit DNS header flags field into `Flags`.
+pub fn Flags.from_u16(bits: u16) -> Flags {
+    Flags {
+        qr: (bits & 0x8000) != 0
+        opcode: Opcode.from_code(((bits >> 11) & 0x0F).to_u8())
+        aa: (bits & 0x0400) != 0
+        tc: (bits & 0x0200) != 0
+        rd: (bits & 0x0100) != 0
+        ra: (bits & 0x0080) != 0
+        z: (bits & 0x0040) != 0
+        ad: (bits & 0x0020) != 0
+        cd: (bits & 0x0010) != 0
+        rcode: RCode.from_code(bits & 0x000F)
+    }
+}
+
+/// Fixed 12-byte RFC 1035 DNS message header.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    /// 16-bit transaction identifier matching replies to queries.
+    pub id: u16 = 0
+    /// Header flags and 4-bit opcode/rcode.
+    pub flags: Flags = Flags {}
+    /// Number of entries in the question section.
+    pub qdcount: u16 = 0
+    /// Number of resource records in the answer section.
+    pub ancount: u16 = 0
+    /// Number of name server records in the authority section.
+    pub nscount: u16 = 0
+    /// Number of resource records in the additional section.
+    pub arcount: u16 = 0
+}
+
+/// Returns an ASCII-lowercased copy of byte `b`.
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Returns an ASCII-uppercased copy of string `s`.
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}

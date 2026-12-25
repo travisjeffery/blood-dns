@@ -1,0 +1,55 @@
+/// Compile-and-run verification tests for every usage snippet documented in `README.md`.
+namespace dns_examples
+
+test "README example: pure wire codec encode, decode, and EDNS0" {
+    let name = dns.wire.Name.parse("example.com")?
+    let query = dns.wire.Message.query_edns(0x1a2b, name, .A, dns.wire.Edns0 {
+        udp_payload_size: 1232
+        dnssec_ok: true
+    })
+    let bytes = dns.wire.encode(query)?
+    let decoded = dns.wire.decode(bytes)?
+    assert decoded == query
+    assert decoded.edns0() is .Some(edns) && edns.udp_payload_size == 1232 && edns.dnssec_ok
+}
+
+test "README example: DoH POST and GET via DohTransport and http.Client.Stub" {
+    let qname = dns.wire.Name.parse("api.example.com")?
+    let reply = dns.wire.Message {
+        header: dns.wire.Header {
+            id: 0
+            flags: dns.wire.Flags { qr: true, rd: true, ra: true, rcode: .NoError }
+            qdcount: 1
+            ancount: 1
+        }
+        questions: [dns.wire.Question { name: qname.clone(), rtype: .A, rclass: .IN }]
+        answers: [
+            dns.wire.Record {
+                name: qname
+                rtype: .A
+                rclass: .IN
+                ttl: 60
+                rdata: .A { addr: std.sys.Ipv4Addr.from_octets([192, 0, 2, 10]) }
+            }
+        ]
+    }
+    let reply_wire = dns.wire.encode(reply)?
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", dns.wire.DOH_MEDIA_TYPE)?
+    let route = http.StubRoute.ok(.Post, .Exact { path: "/dns-query" }, 200, move headers, move reply_wire)
+    let stub = http.ClientStubConfig.empty().with_route(move route)
+
+    provide { std.sys.Random.Fixed, http.Client.Stub(move stub), dns.doh.DohTransport(dns.doh.Config.post("https://cloudflare-dns.com/dns-query")) } {
+        let ips = dns.lookup_a_with_transport("api.example.com", dns.Config.default())?
+        assert ips.len() == 1 && ips[0].text() == "192.0.2.10"
+    }
+}
+
+test "README example: demo CLI helper runs cleanly" {
+    provide { std.sys.Stdio.Capture } {
+        run_demo()?
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("wire round-trip: example.com")
+        assert out.contains("SRV order:")
+    }
+}

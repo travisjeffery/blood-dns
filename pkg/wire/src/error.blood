@@ -1,0 +1,44 @@
+/// Typed errors for the pure DNS wire codec, name parser, and response validator.
+namespace dns.wire
+
+/// Error returned while parsing, decoding, or encoding DNS wire data (RFC 1035 / RFC 6891).
+@derive(Eq, Show)
+pub enum Error {
+    /// Input ended before the required bytes were available.
+    Truncated { at: u64, need: u64 }
+    /// Unexpected bytes remained after a complete DNS message or frame.
+    TrailingBytes { at: u64, remaining: u64 }
+    /// Label length byte used reserved prefix bits (`01` or `10`).
+    InvalidLabelTag { at: u64, tag: u8 }
+    /// A domain label exceeded the RFC 1035 63-octet limit.
+    LabelTooLong { at: u64, len: u64 }
+    /// A wire domain name exceeded the RFC 1035 255-octet limit.
+    NameTooLong { len: u64 }
+    /// A text domain name contained an empty label (for example `a..b` or `.a`).
+    EmptyLabel { at: u64 }
+    /// A name compression pointer created a cycle or exceeded the hop ceiling.
+    PointerLoop { at: u64, target: u64 }
+    /// A name compression pointer targeted a byte at or after its own offset.
+    ForwardPointer { at: u64, target: u64 }
+    /// A name compression pointer targeted an offset outside the packet.
+    PointerOutOfBounds { at: u64, target: u64 }
+    /// Resource record RDATA did not match its type or declared RDLENGTH.
+    InvalidRData { rtype: RecordType, at: u64, detail: str }
+    /// Encoded wire output exceeded the configured size ceiling.
+    MessageTooLarge { len: u64, max: u64 }
+    /// A message section exceeded the 16-bit RFC 1035 count ceiling (65,535).
+    TooManyRecords { section: str, count: u64 }
+    /// A field expected to contain valid UTF-8 or ASCII (such as CAA tag or base64url) was malformed.
+    InvalidText { at: u64, detail: str }
+}
+
+/// Error returned when a decoded DNS response does not match the originating query.
+@derive(Copy, Eq, Show)
+pub enum ValidationError {
+    /// Response transaction ID did not match the query transaction ID.
+    IdMismatch { expected: u16, got: u16 }
+    /// Message did not have the QR (response) flag set.
+    NotAResponse
+    /// Response question section did not match the originating query question.
+    QuestionMismatch
+}

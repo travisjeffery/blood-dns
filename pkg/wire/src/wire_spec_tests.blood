@@ -1,0 +1,274 @@
+/// `pkg/verify` property tests for `dns.wire`:
+/// - Arbitrary DNS messages round-trip through compressed & uncompressed encode/decode.
+/// - `decode`, `Name.decode`, and `decode_tcp_frame` never trap on arbitrary byte slices.
+/// - Arbitrary domain name sequences round-trip through RFC 1035 compression.
+/// - DoH RFC 8484 GET URL base64url encoding round-trips for arbitrary messages.
+namespace dns.wire
+
+priv fn draw_label(mut t: std.Tape) -> Vec<u8> {
+    let len: u64 = 1 + t.pick(12)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        let pick: u64 = t.pick(37)
+        let ch: u8 = if pick < 26 {
+            let base: u8 = if t.bool() { 'a' } else { 'A' }
+            base + pick.to_u8()
+        } else if pick < 36 {
+            '0' + (pick - 26).to_u8()
+        } else {
+            '-'
+        }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn draw_name(mut t: std.Tape) -> Name {
+    // Mix shared suffixes with random labels so compression pointers get exercised heavily.
+    let mode: u64 = t.pick(4)
+    if mode == 0 {
+        return Name.root()
+    }
+    let labels: Vec<Vec<u8>> = []
+    let prefix_count: u64 = t.pick(3)
+    for _ in 0..prefix_count {
+        labels.push(draw_label(mut t))
+    }
+    if mode == 1 {
+        labels.push(std.bytes.of_str("example"))
+        labels.push(std.bytes.of_str("com"))
+    } else if mode == 2 {
+        labels.push(std.bytes.of_str("svc"))
+        labels.push(std.bytes.of_str("example"))
+        labels.push(std.bytes.of_str("com"))
+    } else {
+        labels.push(draw_label(mut t))
+    }
+    Name.from_labels(move labels) ?? Name.root()
+}
+
+priv fn draw_record(mut t: std.Tape) -> Record {
+    let name: Name = draw_name(mut t)
+    let ttl: u32 = t.draw<u32>()
+    let kind: u64 = t.pick(12)
+    match kind {
+        0 => {
+            let addr = std.sys.Ipv4Addr.from_bits(t.draw<u32>())
+            Record { name, rtype: .A, rclass: .IN, ttl, rdata: .A { addr } }
+        }
+        1 => {
+            let addr = std.sys.Ipv6Addr { hi: t.draw<u64>(), lo: t.draw<u64>() }
+            Record { name, rtype: .AAAA, rclass: .IN, ttl, rdata: .AAAA { addr } }
+        }
+        2 => Record { name, rtype: .CNAME, rclass: .IN, ttl, rdata: .CNAME { target: draw_name(mut t) } }
+        3 => Record { name, rtype: .NS, rclass: .IN, ttl, rdata: .NS { nsdname: draw_name(mut t) } }
+        4 => Record { name, rtype: .PTR, rclass: .IN, ttl, rdata: .PTR { ptrdname: draw_name(mut t) } }
+        5 => Record { name, rtype: .MX, rclass: .IN, ttl, rdata: .MX { preference: t.draw<u16>(), exchange: draw_name(mut t) } }
+        6 => {
+            let segs: u64 = 1 + t.pick(3)
+            let strings: Vec<Vec<u8>> = []
+            for _ in 0..segs {
+                strings.push(t.bytes(24))
+            }
+            Record { name, rtype: .TXT, rclass: .IN, ttl, rdata: .TXT { strings } }
+        }
+        7 => Record {
+            name
+            rtype: .SOA
+            rclass: .IN
+            ttl
+            rdata: .SOA {
+                mname: draw_name(mut t)
+                rname: draw_name(mut t)
+                serial: t.draw<u32>()
+                refresh: t.draw<u32>()
+                retry: t.draw<u32>()
+                expire: t.draw<u32>()
+                minimum: t.draw<u32>()
+            }
+        }
+        8 => Record {
+            name
+            rtype: .SRV
+            rclass: .IN
+            ttl
+            rdata: .SRV { priority: t.draw<u16>(), weight: t.draw<u16>(), port: t.draw<u16>(), target: draw_name(mut t) }
+        }
+        9 => {
+            let tag: str = match t.pick(3) {
+                0 => "issue"
+                1 => "issuewild"
+                _ => "iodef"
+            }
+            Record { name, rtype: .CAA, rclass: .IN, ttl, rdata: .CAA { flags: t.draw<u8>(), tag, value: t.bytes(16) } }
+        }
+        10 => {
+            let opt_cnt: u64 = t.pick(3)
+            let opts: Vec<EdnsOption> = []
+            for _ in 0..opt_cnt {
+                opts.push(EdnsOption { code: t.draw<u16>(), data: t.bytes(12) })
+            }
+            Edns0 {
+                udp_payload_size: 512 + t.pick(4096).to_u16()
+                extended_rcode: t.draw<u8>()
+                version: 0
+                dnssec_ok: t.bool()
+                options: opts
+            }.to_record()
+        }
+        _ => {
+            let rcode: u16 = 65 + t.pick(50).to_u16()
+            Record { name, rtype: .Unknown(rcode), rclass: .IN, ttl, rdata: .Unknown { rtype: rcode, data: t.bytes(20) } }
+        }
+    }
+}
+
+priv fn draw_message(mut t: std.Tape) -> Message {
+    let qd: u64 = t.pick(3)
+    let an: u64 = t.pick(4)
+    let ns: u64 = t.pick(2)
+    let ar: u64 = t.pick(2)
+
+    let questions: Vec<Question> = []
+    for _ in 0..qd {
+        let rt: RecordType = match t.pick(10) {
+            0 => .A
+            1 => .AAAA
+            2 => .CNAME
+            3 => .NS
+            4 => .PTR
+            5 => .MX
+            6 => .TXT
+            7 => .SOA
+            8 => .SRV
+            _ => .CAA
+        }
+        questions.push(Question { name: draw_name(mut t), rtype: rt, rclass: .IN })
+    }
+    let answers: Vec<Record> = []
+    for _ in 0..an { answers.push(draw_record(mut t)) }
+    let authorities: Vec<Record> = []
+    for _ in 0..ns { authorities.push(draw_record(mut t)) }
+    let additionals: Vec<Record> = []
+    for _ in 0..ar { additionals.push(draw_record(mut t)) }
+
+    Message {
+        header: Header {
+            id: t.draw<u16>()
+            flags: Flags {
+                qr: t.bool()
+                opcode: Opcode.from_code(t.pick(16).to_u8())
+                aa: t.bool()
+                tc: t.bool()
+                rd: t.bool()
+                ra: t.bool()
+                z: t.bool()
+                ad: t.bool()
+                cd: t.bool()
+                rcode: RCode.from_code(t.pick(16).to_u16())
+            }
+            qdcount: qd.to_u16()
+            ancount: an.to_u16()
+            nscount: ns.to_u16()
+            arcount: ar.to_u16()
+        }
+        questions
+        answers
+        authorities
+        additionals
+    }
+}
+
+test "verify property: arbitrary DNS messages round-trip compressed and uncompressed" {
+    verify.property(seed: 1035, trials: 200) { mut t =>
+        let msg: Message = draw_message(mut t)
+        let ok_c: bool = match try { let wire = encode(msg)?; decode(wire)? } {
+            .Ok(decoded) => decoded == msg
+            .Err(_) => false
+        }
+        let ok_u: bool = match try { let wire = encode_with(msg, EncodeOptions { compress: false })?; decode(wire)? } {
+            .Ok(decoded) => decoded == msg
+            .Err(_) => false
+        }
+        ok_c && ok_u
+    }
+}
+
+test "verify property: message decoder never traps on arbitrary bytes" {
+    verify.property(seed: 6891, trials: 400) { mut t =>
+        let raw: Vec<u8> = t.bytes(160)
+        // Must return either Ok(msg) (which must re-encode cleanly) or Err(Error), never trap.
+        match try decode(raw) {
+            .Ok(msg) => (try encode(msg)).is_ok()
+            .Err(_) => true
+        }
+    }
+}
+
+test "verify property: name compression round-trips arbitrary name sequences" {
+    verify.property(seed: 414, trials: 200) { mut t =>
+        let count: u64 = 1 + t.pick(8)
+        let names: Vec<Name> = []
+        for _ in 0..count {
+            names.push(draw_name(mut t))
+        }
+        let out = std.bytes.Bytes.new()
+        let table: Map<Vec<u8>, u16> = Map.new()
+        let offsets: Vec<u64> = []
+        let encoded_ok: bool = (try {
+            for i in 0..names.len() {
+                offsets.push(out.len())
+                names[i].encode_compressed(mut out, mut table)?
+            }
+        }).is_ok()
+        if !encoded_ok { return false }
+        let buf: [u8] = out.view_of()
+        let pos: u64 = 0
+        for i in 0..names.len() {
+            if pos != offsets[i] { return false }
+            let decoded: Result<(Name, u64), Error> = try Name.decode(buf, pos)
+            match decoded {
+                .Ok((got, next)) => {
+                    if got != names[i] { return false }
+                    pos = next
+                }
+                .Err(_) => return false
+            }
+        }
+        pos == buf.len()
+    }
+}
+
+test "verify property: Name.decode and decode_tcp_frame never trap on arbitrary bytes" {
+    verify.property(seed: 2782, trials: 300) { mut t =>
+        let raw: Vec<u8> = t.bytes(96)
+        let off: u64 = if raw.len() == 0 { 0 } else { t.pick(raw.len() + 4) }
+        let _ = try Name.decode(raw, off)
+        let _ = try decode_tcp_frame(raw)
+        true
+    }
+}
+
+test "verify property: DoH GET URL and TCP framing round-trip for arbitrary messages" {
+    verify.property(seed: 8484, trials: 120) { mut t =>
+        let msg: Message = draw_message(mut t)
+        let res: Result<bool, Error> = try {
+            let wire: Vec<u8> = encode(msg)?
+            let framed: Vec<u8> = encode_tcp_frame(wire)?
+            let (unframed, consumed): (Vec<u8>, u64) = decode_tcp_frame(framed)?
+            if consumed != framed.len() || unframed != wire { return false }
+
+            let base = "https://dns.example/dns-query"
+            let url: str = doh_encode_get_url(base, wire)
+            let prefix = "https://dns.example/dns-query?dns="
+            if !url.starts_with(prefix) { return false }
+            let param: view str = url[prefix.len()..]
+            let decoded: Vec<u8> = doh_decode_dns_param(param.to_owned())?
+            decoded == wire
+        }
+        match res {
+            .Ok(ok) => ok
+            .Err(_) => false
+        }
+    }
+}

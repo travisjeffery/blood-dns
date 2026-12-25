@@ -1,0 +1,102 @@
+/// Upstream server configuration and `/etc/resolv.conf` loader for `dns`.
+namespace dns
+
+/// Default POSIX resolver configuration path.
+pub const DEFAULT_RESOLV_CONF_PATH: str = "/etc/resolv.conf"
+
+/// One configured upstream DNS server endpoint and transport protocol.
+@derive(Eq, Show)
+pub enum Upstream {
+    /// DNS over UDP (RFC 1035), with optional automatic TCP fallback when the TC bit is set.
+    Udp { addr: std.sys.SocketAddr }
+    /// DNS over TCP with 2-byte big-endian length framing (RFC 1035 §4.2.2).
+    Tcp { addr: std.sys.SocketAddr }
+    /// DNS over TLS 1.3 (RFC 7858, default port 853) verifying `server_name` (DNS or IP SAN).
+    Dot { addr: std.sys.SocketAddr, server_name: str }
+}
+
+/// Resolver configuration controlling upstreams, timeouts, retries, EDNS0, and CNAME limits.
+pub struct Config {
+    /// Ordered list of upstream servers to try on each query.
+    pub servers: Vec<Upstream> = [
+        .Udp { addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]), dns.wire.DEFAULT_DNS_PORT) }
+        .Udp { addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([8, 8, 8, 8]), dns.wire.DEFAULT_DNS_PORT) }
+    ]
+    /// Per-attempt timeout in milliseconds (default `3000`).
+    pub timeout_ms: u64 = 3_000
+    /// Additional UDP retry attempts per upstream server after the initial try (default `2`).
+    pub retries: u8 = 2
+    /// Whether a truncated UDP response (`TC=1`) automatically falls back to TCP (default `true`).
+    pub tcp_fallback: bool = true
+    /// Optional EDNS0 OPT record attached to outgoing queries (default 1232-byte payload, DO=false).
+    pub edns0: Option<dns.wire.Edns0> = .Some(dns.wire.Edns0.default())
+    /// Maximum CNAME chain hops followed before failing [[Error.CnameLoop]] (default `8`).
+    pub max_cname_hops: u8 = 8
+    /// Optional search domain suffixes (for example loaded from `/etc/resolv.conf`).
+    pub search: Vec<dns.wire.Name> = []
+    /// Threshold of dots before applying `search` domains (default `1`).
+    pub ndots: u8 = 1
+    /// Optional custom TLS trust store for DoT (`None` loads system roots via `tls.TrustStore.system`).
+    pub dot_roots: Option<tls.TrustStore> = .None
+}
+
+/// Returns default resolver configuration (`1.1.1.1:53`, `8.8.8.8:53`, EDNS0 1232, TCP fallback).
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Returns a resolver configuration targeting a single UDP upstream (with TCP fallback enabled).
+pub fn Config.with_udp(addr: std.sys.SocketAddr) -> Config {
+    Config { servers: [.Udp { addr }] }
+}
+
+/// Returns a resolver configuration targeting a single TCP upstream.
+pub fn Config.with_tcp(addr: std.sys.SocketAddr) -> Config {
+    Config { servers: [.Tcp { addr }] }
+}
+
+/// Returns a resolver configuration targeting a single DoT (RFC 7858) upstream.
+pub fn Config.with_dot(addr: std.sys.SocketAddr, server_name: str) -> Config {
+    Config { servers: [.Dot { addr, server_name: server_name.clone() }] }
+}
+
+/// Builds a `Config` from a parsed [[dns.wire.ResolvConf]].
+/// If `conf.nameservers` is empty, retains the default fallback servers.
+pub fn Config.from_resolv_conf(conf: dns.wire.ResolvConf) -> Config {
+    let base = Config.default()
+    let servers: Vec<Upstream> = []
+    for i in 0..conf.nameservers.len() {
+        let addr = std.sys.SocketAddr.from_ip(conf.nameservers[i], dns.wire.DEFAULT_DNS_PORT)
+        servers.push(.Udp { addr })
+    }
+    let final_servers: Vec<Upstream> = if servers.len() > 0 { servers } else { base.servers }
+    let retries: u8 = if conf.attempts > 1 { conf.attempts - 1 } else { 0 }
+    Config {
+        servers: final_servers
+        timeout_ms: conf.timeout_secs.to_u64() * 1_000
+        retries
+        search: conf.search.clone()
+        ndots: conf.ndots
+        ..base
+    }
+}
+
+/// Reads and parses a `resolv.conf` file at `path`.
+pub fn load_resolv_conf(path: str) -> dns.wire.ResolvConf needs { std.sys.Fs } fails { Error } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => fail Error.Io(std.sys.IoError { kind, path: err_path })
+        std.Malformed { at } => fail Error.Wire(.InvalidText { at, detail: "resolv.conf is not valid UTF-8" })
+    }
+    dns.wire.parse_resolv_conf(text)
+}
+
+/// Loads resolver configuration from `/etc/resolv.conf` if readable and non-empty,
+/// otherwise falls back cleanly to [[Config.default]].
+pub fn Config.from_system() -> Config needs { std.sys.Fs } {
+    match try load_resolv_conf(DEFAULT_RESOLV_CONF_PATH) {
+        .Ok(conf) => Config.from_resolv_conf(conf)
+        .Err(_) => Config.default()
+    }
+}
